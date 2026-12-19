@@ -263,3 +263,162 @@ def test_faz1_handheld_tablet_edge_cases(monkeypatch):
     ok, enc4 = cv2.imencode(".jpg", img4)
     assert ok
     _check(enc4.tobytes(), gt4, "wood_grain_desk")
+
+
+def test_faz1_five_known_keys_brand_and_millimeter_benchmark():
+    """
+    Ölçüleri ve baş (bow) marka kabartması bilinen 5 standart anahtar (KALE-5, YALE-5, BAY-TEC,
+    ABUS-5, SCHLAGE-6) üzerinde uçtan uca marka OCR, milimetrik derinlik (<=0.18mm), yatay konum
+    (<=0.25mm), 2D hibrit CAD çizim ve Türkçe Unicode PDF üretim doğruluğunu test eder.
+    """
+    sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
+    from synthetic_photo_factory import KeySpec, SceneSpec, render_scene
+    from app.report_generator import generate_2d_key_vector_base64, generate_cutting_card_pdf
+
+    cases = [
+        (
+            "KALE-5",
+            "KALE",
+            SceneSpec(
+                key=KeySpec(
+                    [4.00, 7.60, 11.20, 14.80, 18.40],
+                    [0.80, 1.80, 1.20, 2.40, 1.50],
+                    blade_width_mm=6.40,
+                    blade_length_mm=24.0,
+                    metal="brass",
+                    brand_text="KALE",
+                    brand_vertical=True,
+                ),
+                key_angle_deg=5.0,
+                teeth_up=True,
+                bow_left=True,
+                perspective=0.03,
+                seed=301,
+            ),
+        ),
+        (
+            "YALE-5",
+            "YALE",
+            SceneSpec(
+                key=KeySpec(
+                    [3.80, 7.30, 10.80, 14.30, 17.80],
+                    [1.00, 2.00, 0.50, 2.50, 1.50],
+                    blade_width_mm=6.10,
+                    blade_length_mm=23.2,
+                    metal="nickel",
+                    brand_text="YALE",
+                    brand_vertical=False,
+                ),
+                key_angle_deg=-7.0,
+                teeth_up=False,
+                bow_left=True,
+                perspective=0.04,
+                seed=302,
+            ),
+        ),
+        (
+            "BAY-TEC",
+            "BAY-TEC",
+            SceneSpec(
+                key=KeySpec(
+                    [4.20, 7.50, 10.80, 14.10, 17.40],
+                    [1.10, 2.10, 1.60, 0.65, 2.15],
+                    blade_width_mm=5.80,
+                    blade_length_mm=21.6,
+                    metal="brass",
+                    brand_text="BAY-TEC",
+                    brand_vertical=True,
+                ),
+                key_angle_deg=3.0,
+                teeth_up=False,
+                bow_left=True,
+                perspective=0.03,
+                seed=303,
+            ),
+        ),
+        (
+            "ABUS-5",
+            "ABUS",
+            SceneSpec(
+                key=KeySpec(
+                    [3.90, 7.70, 11.50, 15.30, 19.10],
+                    [0.55, 2.25, 0.70, 2.45, 1.15],
+                    blade_width_mm=6.35,
+                    blade_length_mm=24.6,
+                    metal="nickel",
+                    brand_text="ABUS",
+                    brand_vertical=True,
+                ),
+                key_angle_deg=-11.0,
+                teeth_up=True,
+                bow_left=False,
+                perspective=0.04,
+                seed=304,
+            ),
+        ),
+        (
+            "SCHLAGE-6",
+            "SCHLAGE",
+            SceneSpec(
+                key=KeySpec(
+                    [3.60, 7.55, 11.50, 15.45, 19.40, 23.35],
+                    [0.75, 1.90, 1.15, 2.60, 0.85, 2.10],
+                    blade_width_mm=6.80,
+                    blade_length_mm=28.0,
+                    metal="brass",
+                    brand_text="SCHLAGE",
+                    brand_vertical=True,
+                ),
+                key_angle_deg=8.0,
+                teeth_up=True,
+                bow_left=True,
+                perspective=0.03,
+                seed=305,
+            ),
+        ),
+    ]
+
+    for label, expected_brand, sc in cases:
+        raw_bytes, gt = render_scene(sc)
+        res = analyze_key_image(raw_bytes, profile_type="AUTO")
+
+        assert res["detected_brand"] == expected_brand, (
+            f"{label}: marka uyuşmadı ({res['detected_brand']} != {expected_brand})"
+        )
+        assert len(res["raw_depths_mm"]) == len(gt["cut_depths_mm"]), f"{label}: pin sayısı uyuşmadı"
+
+        d_err = np.abs(np.array(res["raw_depths_mm"]) - np.array(gt["cut_depths_mm"]))
+        x_err = np.abs(np.array(res["valley_positions_mm"]) - np.array(gt["cut_positions_mm"]))
+        bw_err = abs(res["blade_width_mm"] - gt["blade_width_mm"])
+
+        assert d_err.max() <= 0.18, f"{label}: d_max={d_err.max():.3f}mm ({res['raw_depths_mm']} vs {gt['cut_depths_mm']})"
+        assert x_err.max() <= 0.25, f"{label}: x_max={x_err.max():.3f}mm"
+        assert bw_err <= 0.20, f"{label}: bw_err={bw_err:.3f}mm"
+
+        vec_b64 = generate_2d_key_vector_base64(
+            raw_depths_mm=res["raw_depths_mm"],
+            profile_type=expected_brand,
+            valley_positions_mm=res["valley_positions_mm"],
+            profile_outline_mm=res["profile_outline_mm"],
+            blade_width_mm=res["blade_width_mm"],
+            blade_length_mm=res["blade_length_mm"],
+            total_length_mm=res["total_length_mm"],
+            bow_height_mm=res["bow_height_mm"],
+        )
+        assert len(vec_b64) > 2000
+
+        pdf_bytes = generate_cutting_card_pdf(
+            key_name=f"Çalışma Odası — {label} Anahtarı (ŞİĞÜÖÇ)",
+            profile_type=expected_brand,
+            bitting_code=None,
+            raw_depths_mm=res["raw_depths_mm"],
+            macs_valid=True,
+            macs_state="Q_VALID",
+            gcode_text="G21\nG90\nG01 X4.00 Z-1.00 F120",
+            vector_png_base64=vec_b64,
+            valley_positions_mm=res["valley_positions_mm"],
+            blade_width_mm=res["blade_width_mm"],
+            blade_length_mm=res["blade_length_mm"],
+            total_length_mm=res["total_length_mm"],
+        )
+        assert pdf_bytes.startswith(b"%PDF-") and len(pdf_bytes) > 10000

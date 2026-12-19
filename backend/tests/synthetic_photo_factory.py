@@ -41,6 +41,8 @@ class KeySpec:
     bow_radius_mm: float = 10.5
     hole_radius_mm: float = 2.4
     metal: str = "brass"  # brass | nickel
+    brand_text: Optional[str] = None
+    brand_vertical: bool = False
 
 
 @dataclass
@@ -207,6 +209,44 @@ def render_scene(scene: SceneSpec) -> Tuple[bytes, Dict]:
     # Metal parlaklık bantları (specular)
     band = 0.75 + 0.35 * np.sin((xx * 0.6 + yy * 0.8) / (world_ppm * 2.5))
     metal = np.clip(metal * band[:, :, None], 0, 255)
+
+    # Opsiyonel anahtar başı (bow) marka kabartması (emboss efekti: koyu gölge + parlak kabartma kenarı)
+    if scene.key.brand_text:
+        bow_cx_mm = -scene.key.collar_len_mm - scene.key.bow_radius_mm * 0.92
+        bow_cy_mm = scene.key.blade_width_mm * 0.5
+        # Yazıyı anahtarlık deliğinin sağındaki (omuz tarafı) düz baş yüzeyine yerleştir
+        stamp_local_mm = np.array([[bow_cx_mm + scene.key.bow_radius_mm * 0.25, -bow_cy_mm]])
+        stamp_w = _transform(stamp_local_mm, scene.key_angle_deg, scene.key_offset_mm, flip_x, flip_y)[0]
+        stamp_px = to_world_px(stamp_w[None, :])[0]
+
+        canvas_sz = int(round(scene.key.bow_radius_mm * 2.2 * world_ppm))
+        txt_mask = np.zeros((canvas_sz, canvas_sz), dtype=np.uint8)
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        # Metni baş genişliğine sığdır
+        f_scale = 1.15 if len(scene.key.brand_text) <= 5 else 0.82
+        thickness = 4
+        (tw, th), _ = cv2.getTextSize(scene.key.brand_text, font, f_scale, thickness)
+        tx = max(4, (canvas_sz - tw) // 2)
+        ty = min(canvas_sz - 6, (canvas_sz + th) // 2)
+        cv2.putText(txt_mask, scene.key.brand_text, (tx, ty), font, f_scale, 255, thickness, cv2.LINE_AA)
+        rot_deg = -scene.key_angle_deg + (90.0 if scene.key.brand_vertical else 0.0)
+        if flip_x:
+            rot_deg += 180.0
+        M_txt = cv2.getRotationMatrix2D((canvas_sz / 2.0, canvas_sz / 2.0), rot_deg, 1.0)
+        txt_rot = cv2.warpAffine(txt_mask, M_txt, (canvas_sz, canvas_sz), flags=cv2.INTER_LINEAR)
+
+        x_s = int(round(stamp_px[0] - canvas_sz / 2.0))
+        y_s = int(round(stamp_px[1] - canvas_sz / 2.0))
+        x0_c, y0_c = max(0, x_s), max(0, y_s)
+        x1_c, y1_c = min(W, x_s + canvas_sz), min(H, y_s + canvas_sz)
+        if x1_c > x0_c and y1_c > y0_c:
+            sub = txt_rot[y0_c - y_s : y1_c - y_s, x0_c - x_s : x1_c - x_s].astype(np.float32) / 255.0
+            # Kabartma (emboss): karanlık oluk + hafif parlak kenar
+            sub_hi = np.roll(np.roll(sub, -2, axis=0), -2, axis=1)
+            metal_patch = metal[y0_c:y1_c, x0_c:x1_c]
+            metal_patch = np.clip(metal_patch * (1.0 - 0.68 * sub[:, :, None]) + 28.0 * sub_hi[:, :, None], 0, 255)
+            metal[y0_c:y1_c, x0_c:x1_c] = metal_patch
+
     alpha = (key_mask.astype(np.float32) / 255.0)[:, :, None]
     world = world * (1 - alpha) + metal * alpha
 

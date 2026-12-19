@@ -148,23 +148,14 @@ class _SplashScreenState extends State<SplashScreen>
                         ),
                       ),
                     ),
-                    const SizedBox(height: 24),
+                    const SizedBox(height: 22),
                     const Text(
                       'KeyVault-AI',
                       style: TextStyle(
-                        fontSize: 26,
+                        fontSize: 27,
                         fontWeight: FontWeight.w800,
                         color: Colors.white,
-                        letterSpacing: 0.6,
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      'Dijital Anahtar Kasası',
-                      style: TextStyle(
-                        fontSize: 13.5,
-                        color: const Color(0xFF38BDF8).withOpacity(0.85),
-                        letterSpacing: 0.3,
+                        letterSpacing: 1.4,
                       ),
                     ),
                   ],

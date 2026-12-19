@@ -213,6 +213,72 @@ class _CameraScanScreenState extends State<CameraScanScreen> {
     });
   }
 
+  void _showScanGuideDialog() {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1E293B),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Row(
+          children: [
+            Icon(Icons.tips_and_updates_rounded, color: Color(0xFF38BDF8)),
+            SizedBox(width: 10),
+            Text(
+              'Kusursuz Tarama Rehberi',
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: 17,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+          ],
+        ),
+        content: const Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '1. Referans Kart ve Boşluk:',
+              style: TextStyle(color: Color(0xFF38BDF8), fontWeight: FontWeight.bold),
+            ),
+            SizedBox(height: 3),
+            Text(
+              'Standart kredi/kimlik kartını ve anahtarı aynı düz zemine, aralarında en az 5–10 mm boşluk olacak şekilde yerleştirin.',
+              style: TextStyle(color: Colors.white70, fontSize: 13),
+            ),
+            SizedBox(height: 12),
+            Text(
+              '2. Marka Okuma ve Yön:',
+              style: TextStyle(color: Color(0xFF38BDF8), fontWeight: FontWeight.bold),
+            ),
+            SizedBox(height: 3),
+            Text(
+              'Diş yönü otomatik hizalanır; ancak marka kabartmasının bulunduğu yüzü üste koymanız otomatik marka tanımayı güçlendirir.',
+              style: TextStyle(color: Colors.white70, fontSize: 13),
+            ),
+            SizedBox(height: 12),
+            Text(
+              '3. Çekim Açısı ve Işık:',
+              style: TextStyle(color: Color(0xFF38BDF8), fontWeight: FontWeight.bold),
+            ),
+            SizedBox(height: 3),
+            Text(
+              'Kamerayı mümkün olduğunca dik tutun ve açık/düz bir masa yüzeyi kullanın. Sonuç ekranında çizimi iki parmağınızla yakınlaştırabilirsiniz.',
+              style: TextStyle(color: Colors.white70, fontSize: 13),
+            ),
+          ],
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            style: FilledButton.styleFrom(backgroundColor: const Color(0xFF0EA5E9)),
+            child: const Text('Anladım'),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   void dispose() {
     _cameraController?.dispose();
@@ -233,6 +299,15 @@ class _CameraScanScreenState extends State<CameraScanScreen> {
         backgroundColor: Colors.transparent,
         elevation: 0,
         actions: [
+          if (!isInPreviewState)
+            IconButton(
+              onPressed: _showScanGuideDialog,
+              icon: const Icon(
+                Icons.help_outline_rounded,
+                color: Colors.white70,
+              ),
+              tooltip: 'Tarama Rehberi',
+            ),
           if (!isInPreviewState && _isCameraInitialized)
             IconButton(
               onPressed: _toggleFlash,

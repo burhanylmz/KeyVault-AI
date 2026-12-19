@@ -21,7 +21,9 @@ class VaultListScreen extends StatefulWidget {
 }
 
 class _VaultListScreenState extends State<VaultListScreen> {
+  final TextEditingController _searchController = TextEditingController();
   List<KeyVaultItem> _keys = [];
+  String _searchQuery = '';
   bool _isLoading = true;
   String? _error;
 
@@ -29,6 +31,22 @@ class _VaultListScreenState extends State<VaultListScreen> {
   void initState() {
     super.initState();
     _loadVaultItems();
+  }
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  List<KeyVaultItem> get _filteredKeys {
+    final q = _searchQuery.trim().toLowerCase();
+    if (q.isEmpty) return _keys;
+    return _keys.where((k) {
+      return k.keyName.toLowerCase().contains(q) ||
+          k.profileType.toLowerCase().contains(q) ||
+          (k.bittingCode ?? '').toLowerCase().contains(q);
+    }).toList();
   }
 
   Future<void> _loadVaultItems() async {
@@ -142,33 +160,88 @@ class _VaultListScreenState extends State<VaultListScreen> {
                         ),
                       ),
                     )
-                  : RefreshIndicator(
-                      onRefresh: _loadVaultItems,
-                      child: ListView.builder(
-                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 90),
-                        itemCount: _keys.length,
-                        itemBuilder: (context, index) {
-                          final item = _keys[index];
-                          return _ModernKeyCard(
-                            item: item,
-                            onTap: () async {
-                              final deleted =
-                                  await Navigator.of(context).push<bool>(
-                                MaterialPageRoute(
-                                  builder: (_) => KeyDetailExportScreen(
-                                    item: item,
-                                    apiService: widget.apiService,
-                                    authStorage: widget.authStorage,
+                  : Column(
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+                          child: TextField(
+                            controller: _searchController,
+                            onChanged: (v) => setState(() => _searchQuery = v),
+                            style: const TextStyle(color: Colors.white),
+                            decoration: InputDecoration(
+                              hintText: 'Anahtar adı veya marka ara...',
+                              hintStyle: const TextStyle(color: Colors.white38),
+                              prefixIcon: const Icon(
+                                Icons.search_rounded,
+                                color: Color(0xFF38BDF8),
+                              ),
+                              suffixIcon: _searchQuery.isNotEmpty
+                                  ? IconButton(
+                                      onPressed: () {
+                                        _searchController.clear();
+                                        setState(() => _searchQuery = '');
+                                      },
+                                      icon: const Icon(
+                                        Icons.close_rounded,
+                                        color: Colors.white54,
+                                        size: 20,
+                                      ),
+                                    )
+                                  : null,
+                              filled: true,
+                              fillColor: const Color(0xFF1E293B),
+                              contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                                vertical: 12,
+                              ),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(16),
+                                borderSide: BorderSide.none,
+                              ),
+                            ),
+                          ),
+                        ),
+                        Expanded(
+                          child: _filteredKeys.isEmpty
+                              ? const Center(
+                                  child: Text(
+                                    'Aramanızla eşleşen anahtar bulunamadı.',
+                                    style: TextStyle(color: Colors.white60),
+                                  ),
+                                )
+                              : RefreshIndicator(
+                                  onRefresh: _loadVaultItems,
+                                  child: ListView.builder(
+                                    padding: const EdgeInsets.fromLTRB(
+                                        16, 4, 16, 90),
+                                    itemCount: _filteredKeys.length,
+                                    itemBuilder: (context, index) {
+                                      final item = _filteredKeys[index];
+                                      return _ModernKeyCard(
+                                        item: item,
+                                        onTap: () async {
+                                          final deleted =
+                                              await Navigator.of(context)
+                                                  .push<bool>(
+                                            MaterialPageRoute(
+                                              builder: (_) =>
+                                                  KeyDetailExportScreen(
+                                                item: item,
+                                                apiService: widget.apiService,
+                                                authStorage: widget.authStorage,
+                                              ),
+                                            ),
+                                          );
+                                          if (deleted == true) {
+                                            await _loadVaultItems();
+                                          }
+                                        },
+                                      );
+                                    },
                                   ),
                                 ),
-                              );
-                              if (deleted == true) {
-                                await _loadVaultItems();
-                              }
-                            },
-                          );
-                        },
-                      ),
+                        ),
+                      ],
                     ),
     );
   }

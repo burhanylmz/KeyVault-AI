@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import base64
 import io
-from typing import Any, Dict, List, Optional
+import os
+from typing import Any, Dict, List, Optional, Tuple
 
 import matplotlib
 
@@ -22,7 +23,51 @@ import numpy as np
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.utils import ImageReader
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas
+
+_PDF_FONTS_REGISTERED = False
+_PDF_FONT_REGULAR = "Helvetica"
+_PDF_FONT_BOLD = "Helvetica-Bold"
+_PDF_FONT_MONO = "Courier"
+
+
+def _ensure_pdf_unicode_fonts() -> Tuple[str, str, str]:
+    """
+    ReportLab için Türkçe karakterleri (ç, ğ, ı, İ, ö, ş, ü, Δ, →) eksiksiz destekleyen
+    TrueType (DejaVuSans / DejaVuSansMono) yazı tiplerini bir kez kaydeder.
+    """
+    global _PDF_FONTS_REGISTERED, _PDF_FONT_REGULAR, _PDF_FONT_BOLD, _PDF_FONT_MONO
+    if _PDF_FONTS_REGISTERED:
+        return _PDF_FONT_REGULAR, _PDF_FONT_BOLD, _PDF_FONT_MONO
+
+    ttf_dir = os.path.join(matplotlib.get_data_path(), "fonts", "ttf")
+    candidates = [
+        ("KeyVaultSans", os.path.join(ttf_dir, "DejaVuSans.ttf")),
+        ("KeyVaultSans-Bold", os.path.join(ttf_dir, "DejaVuSans-Bold.ttf")),
+        ("KeyVaultMono", os.path.join(ttf_dir, "DejaVuSansMono.ttf")),
+    ]
+    registered: Dict[str, bool] = {}
+    for font_name, font_path in candidates:
+        if os.path.isfile(font_path):
+            try:
+                pdfmetrics.registerFont(TTFont(font_name, font_path))
+                registered[font_name] = True
+            except Exception:
+                registered[font_name] = False
+
+    if registered.get("KeyVaultSans"):
+        _PDF_FONT_REGULAR = "KeyVaultSans"
+    if registered.get("KeyVaultSans-Bold"):
+        _PDF_FONT_BOLD = "KeyVaultSans-Bold"
+    elif registered.get("KeyVaultSans"):
+        _PDF_FONT_BOLD = "KeyVaultSans"
+    if registered.get("KeyVaultMono"):
+        _PDF_FONT_MONO = "KeyVaultMono"
+
+    _PDF_FONTS_REGISTERED = True
+    return _PDF_FONT_REGULAR, _PDF_FONT_BOLD, _PDF_FONT_MONO
 
 
 def generate_2d_key_vector_base64(
@@ -332,6 +377,8 @@ def generate_cutting_card_pdf(
             total_length_mm=total_length_mm,
         )
 
+    font_reg, font_bold, font_mono = _ensure_pdf_unicode_fonts()
+
     pdf_buf = io.BytesIO()
     c = canvas.Canvas(pdf_buf, pagesize=A4)
     page_w, page_h = A4
@@ -340,9 +387,9 @@ def generate_cutting_card_pdf(
     c.setFillColor(colors.HexColor("#0F172A"))
     c.rect(0, page_h - 65, page_w, 65, fill=1, stroke=0)
     c.setFillColor(colors.white)
-    c.setFont("Helvetica-Bold", 15)
-    c.drawString(35, page_h - 36, "KeyVault-AI - Endustriyel CNC & Anahtarci Kesim Karti")
-    c.setFont("Helvetica", 9)
+    c.setFont(font_bold, 14)
+    c.drawString(35, page_h - 36, "KeyVault-AI — Endüstriyel CNC & Anahtarcı Kesim Kartı")
+    c.setFont(font_reg, 8.8)
     c.drawString(
         35,
         page_h - 52,
@@ -352,22 +399,22 @@ def generate_cutting_card_pdf(
     # Meta Bilgiler ve MACS DFA Durumu
     y_cursor = page_h - 88
     c.setFillColor(colors.black)
-    c.setFont("Helvetica-Bold", 11)
-    c.drawString(35, y_cursor, f"Anahtar Adi: {key_name}")
+    c.setFont(font_bold, 10.5)
+    c.drawString(35, y_cursor, f"Anahtar Adı: {key_name}")
     c.drawString(300, y_cursor, f"Marka / Profil: {profile_type}")
 
     y_cursor -= 16
     mode_str = (
         f"{bitting_code} (Standart Fabrika Tablosu)"
         if bitting_code
-        else "Uretici Tablosu Yok - Dogrudan Milimetrik CNC (RAW_MODE)"
+        else "Üretici Tablosu Yok — Doğrudan Milimetrik CNC (RAW_MODE)"
     )
-    c.setFont("Helvetica", 9.5)
+    c.setFont(font_reg, 8.8)
     c.drawString(35, y_cursor, f"Kesim Modu: {mode_str}")
 
-    macs_label = f"URETIME UYGUN ({macs_state})" if macs_valid else f"KESIM UYARISI ({macs_state})"
+    macs_label = f"ÜRETİME UYGUN ({macs_state})" if macs_valid else f"KESİM UYARISI ({macs_state})"
     c.setFillColor(colors.HexColor("#15803D") if macs_valid else colors.HexColor("#DC2626"))
-    c.setFont("Helvetica-Bold", 9.5)
+    c.setFont(font_bold, 8.8)
     c.drawString(360, y_cursor, f"MACS DFA: {macs_label}")
 
     # 2D Vektör Çizimi Gömme
@@ -378,7 +425,8 @@ def generate_cutting_card_pdf(
         c.drawImage(img_reader, 35, y_cursor, width=520, height=165, preserveAspectRatio=True)
     except Exception:
         c.setFillColor(colors.black)
-        c.drawString(35, y_cursor + 80, "[2D Vektor Cizimi]")
+        c.setFont(font_reg, 9)
+        c.drawString(35, y_cursor + 80, "[2D Vektör Çizimi]")
 
     x_positions = (
         valley_positions_mm
@@ -398,37 +446,37 @@ def generate_cutting_card_pdf(
     # Genel Anahtar Kumpas Ölçüleri
     y_cursor -= 20
     c.setFillColor(colors.HexColor("#0F172A"))
-    c.setFont("Helvetica-Bold", 10)
+    c.setFont(font_bold, 9.0)
     c.drawString(
         35,
         y_cursor,
-        f"Genel Kumpas Olculeri: Toplam Boy: {eff_total_len:.2f} mm  |  Namlu Boyu (X=0->Uc): {eff_blade_len:.2f} mm  |  Kesilmemis Namlu Eni: {eff_blade_w:.2f} mm",
+        f"Genel Kumpas Ölçüleri: Toplam Boy: {eff_total_len:.2f} mm  |  Namlu Boyu (X=0 → Uç): {eff_blade_len:.2f} mm  |  Kesilmemiş Namlu Eni: {eff_blade_w:.2f} mm",
     )
 
     # Diş Çukuru, Yatay Konum, Aralık ve Kalan Kalınlık Tablosu
     y_cursor -= 22
-    c.setFont("Helvetica-Bold", 10.5)
-    c.drawString(35, y_cursor, "1. Tam Milimetrik Dis ve Kumpas Tablosu (Omuz X=0 ve Sirt Referansli)")
+    c.setFont(font_bold, 10.0)
+    c.drawString(35, y_cursor, "1. Tam Milimetrik Diş ve Kumpas Tablosu (Omuz X=0 ve Sırt Referanslı)")
 
     y_cursor -= 16
-    c.setFont("Helvetica-Bold", 8.5)
-    c.drawString(38, y_cursor, "Dis No")
+    c.setFont(font_bold, 8.2)
+    c.drawString(38, y_cursor, "Diş No")
     c.drawString(95, y_cursor, "Yatay Konum (X)")
-    c.drawString(190, y_cursor, "Dis Araligi (dX)")
-    c.drawString(285, y_cursor, "Kesim Derinligi")
-    c.drawString(385, y_cursor, "Kalan Kalinlik (Kumpas)")
+    c.drawString(190, y_cursor, "Diş Aralığı (ΔX)")
+    c.drawString(285, y_cursor, "Kesim Derinliği")
+    c.drawString(385, y_cursor, "Kalan Kalınlık (Kumpas)")
     c.drawString(500, y_cursor, "Fabrika Kodu")
     c.line(35, y_cursor - 4, 555, y_cursor - 4)
 
     bitting_parts = bitting_code.split("-") if bitting_code else ["-"] * len(raw_depths_mm)
 
-    c.setFont("Helvetica", 8.5)
+    c.setFont(font_reg, 8.2)
     for idx, (x_mm, d_mm) in enumerate(zip(x_positions, raw_depths_mm), start=1):
         y_cursor -= 14
         b_val = bitting_parts[idx - 1] if idx - 1 < len(bitting_parts) else "-"
         dx_mm = x_mm if idx == 1 else (x_mm - x_positions[idx - 2])
         rem_mm = max(0.5, round(eff_blade_w - float(d_mm), 2))
-        c.drawString(38, y_cursor, f"Dis #{idx} (D{idx})")
+        c.drawString(38, y_cursor, f"Diş #{idx} (D{idx})")
         c.drawString(95, y_cursor, f"{x_mm:.2f} mm")
         c.drawString(190, y_cursor, f"{dx_mm:.2f} mm")
         c.drawString(285, y_cursor, f"-{d_mm:.2f} mm")
@@ -438,8 +486,8 @@ def generate_cutting_card_pdf(
     # CNC G-Code Komut Satırları
     y_cursor -= 24
     c.setFillColor(colors.HexColor("#0F172A"))
-    c.setFont("Helvetica-Bold", 10.5)
-    c.drawString(35, y_cursor, "2. Derlenen ISO CNC G-Code Komutlari (.gcode)")
+    c.setFont(font_bold, 10.0)
+    c.drawString(35, y_cursor, "2. Derlenen ISO CNC G-Code Komutları (.gcode)")
 
     y_cursor -= 10
     c.setFillColor(colors.HexColor("#F1F5F9"))
@@ -447,7 +495,7 @@ def generate_cutting_card_pdf(
     c.rect(35, y_cursor - box_height, 520, box_height, fill=1, stroke=1)
 
     c.setFillColor(colors.HexColor("#0F172A"))
-    c.setFont("Courier", 8)
+    c.setFont(font_mono, 7.8)
     text_y = y_cursor - 13
     for line in gcode_text.strip().splitlines():
         if text_y < 40:

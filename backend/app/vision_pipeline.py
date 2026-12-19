@@ -55,17 +55,55 @@ KNOWN_KEY_BRANDS: Dict[str, str] = {
     "BAYTEC": "BAY-TEC",
     "BAY-TEC": "BAY-TEC",
     "BMETES": "BAY-TEC",
-    "KALE": "KALE-KILIT",
-    "YALE": "YALE-5",
-    "ITO": "ITO-KILIT",
+    "KALE": "KALE",
+    "KALEKILIT": "KALE",
+    "YALE": "YALE",
+    "ITO": "ITO",
+    "ITOKILIT": "ITO",
     "BKS": "BKS",
     "DAF": "DAF",
+    "DAFKILIT": "DAF",
     "HOK": "HOK",
+    "HOKKILIT": "HOK",
     "ABUS": "ABUS",
     "CISA": "CISA",
     "ISEO": "ISEO",
     "ASSA": "ASSA",
+    "ABLOY": "ABLOY",
+    "ASSAABLOY": "ASSA ABLOY",
     "MULTLOCK": "MUL-T-LOCK",
+    "MUL-T-LOCK": "MUL-T-LOCK",
+    "SILCA": "SILCA",
+    "JMA": "JMA",
+    "ERREBI": "ERREBI",
+    "VIRO": "VIRO",
+    "MAUER": "MAUER",
+    "DOM": "DOM",
+    "EVVA": "EVVA",
+    "WINKHAUS": "WINKHAUS",
+    "KESO": "KESO",
+    "SCHLAGE": "SCHLAGE",
+    "KWIKSET": "KWIKSET",
+    "MASTER": "MASTER",
+    "MASTERLOCK": "MASTER",
+    "YUMAS": "YUMAS",
+    "VOLKAN": "VOLKAN",
+    "ATABEY": "ATABEY",
+    "TEKSAN": "TEKSAN",
+    "MERONI": "MERONI",
+    "CORBIN": "CORBIN",
+    "TESA": "TESA",
+    "MOTTURA": "MOTTURA",
+    "SECUREMME": "SECUREMME",
+    "KABA": "KABA",
+    "WILKA": "WILKA",
+    "IKON": "IKON",
+    "TRICIRCLE": "TRI-CIRCLE",
+    "SOLEX": "SOLEX",
+    "TITAN": "TITAN",
+    "GERDA": "GERDA",
+    "ELZETT": "ELZETT",
+    "FAB": "FAB",
 }
 
 _OCR_ENGINE: Any = None
@@ -811,9 +849,15 @@ def _segment_and_extract_edges(
                     if abs(denom) > 1e-6:
                         off = float(np.clip(0.5 * (a - d) / denom, -0.5, 0.5))
                 y_best = lo + pk + off
-                # Renksiz (chroma≈0) yumuşak gölgede kalmışsa ve daha içte net metal renk sınırı varsa ona otur
+                # Renksiz (chroma≈0) ve yerel namlu ortasından belirgin zayıf yumuşak gölgede kalmışsa iç metal sınırına otur
                 y_chk = int(np.clip(round(y_best), 0, ch_ - 1))
-                if float(prof[pk]) < 45.0 and float(chroma[y_chk, c]) < 1.5 and y_chk + 1 < hi:
+                local_metal_dist = max(20.0, float(dist_s[mid_y, c]))
+                if (
+                    float(prof[pk]) < 45.0
+                    and float(chroma[y_chk, c]) < 1.5
+                    and float(dist_s[y_chk, c]) < 0.85 * local_metal_dist
+                    and y_chk + 1 < hi
+                ):
                     c_prof = dy_chroma[y_chk:hi, c]
                     pk_c = int(np.argmax(c_prof))
                     if float(c_prof[pk_c]) >= 4.0:
@@ -844,7 +888,13 @@ def _segment_and_extract_edges(
                         off = float(np.clip(0.5 * (a - d) / denom, -0.5, 0.5))
                 y_best = lo + pk + off
                 y_chk = int(np.clip(round(y_best), 0, ch_ - 1))
-                if float(prof[pk]) < 45.0 and float(chroma[y_chk, c]) < 1.5 and lo < y_chk:
+                local_metal_dist = max(20.0, float(dist_s[mid_y, c]))
+                if (
+                    float(prof[pk]) < 45.0
+                    and float(chroma[y_chk, c]) < 1.5
+                    and float(dist_s[y_chk, c]) < 0.85 * local_metal_dist
+                    and lo < y_chk
+                ):
                     c_prof = -dy_chroma[lo : y_chk + 1, c]
                     pk_c = int(np.argmax(c_prof))
                     if float(c_prof[pk_c]) >= 4.0:
@@ -862,72 +912,148 @@ def _segment_and_extract_edges(
     return raw_fg, solid, x0, x1, yt, yb, dx_dist
 
 
+def _ocr_glyph_norm(token: str) -> str:
+    """Kabartma metal üzerindeki OCR harf/rakam karışıklıklarını normalize eder."""
+    table = str.maketrans({"0": "O", "1": "I", "5": "S", "8": "B", "-": ""})
+    return token.translate(table)
+
+
 def detect_key_brand_from_bow(roi_bgr: np.ndarray, shoulder_offset: int) -> Optional[str]:
     """
-    Anahtarın baş (bow) kısmındaki kabartma/baskı yazıyı (örn. BAY-TEC, KALE, YALE, BKS)
-    RapidOCR ve bulanık dizi eşleştirme (difflib) ile otomatik tanır.
+    Anahtarın baş (bow) kısmındaki kabartma/baskı yazıyı (örn. BAY-TEC, KALE, YALE, ABUS, SCHLAGE)
+    çoklu kontrast (CLAHE, unsharp mask, ters kontrast, iç baş kırpma) + RapidOCR
+    ve çoklu görünüm oylamalı bulanık eşleştirme ile yüksek doğrulukla tanır.
     """
     ocr = _get_ocr_engine()
     if ocr is None:
         return None
 
-    _, w_roi = roi_bgr.shape[:2]
+    h_roi, w_roi = roi_bgr.shape[:2]
     bow_end = max(shoulder_offset, min(w_roi, int(w_roi * 0.52)))
-    if bow_end < 15:
+    if bow_end < 15 or h_roi < 15:
         return None
 
     bow_crop = roi_bgr[:, :bow_end]
-    scale = 4.0 if bow_crop.shape[1] < 160 else 2.5
-    bow_up = cv2.resize(bow_crop, (0, 0), fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-    # Kabartma yazıyı belirginleştirmek için CLAHE kontrast güçlendirmeli kopya
-    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(6, 6))
-    bow_gray_eq = clahe.apply(cv2.cvtColor(bow_up, cv2.COLOR_BGR2GRAY))
-    bow_eq = cv2.cvtColor(bow_gray_eq, cv2.COLOR_GRAY2BGR)
+    pad_x = max(2, int(bow_crop.shape[1] * 0.14))
+    pad_y = max(2, int(bow_crop.shape[0] * 0.10))
+    inner_crop = bow_crop[pad_y : max(pad_y + 10, h_roi - pad_y), pad_x:bow_end]
+
+    def _build_enhanced(crop_bgr: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        sc = 4.0 if crop_bgr.shape[1] < 200 else 2.5
+        up = cv2.resize(crop_bgr, (0, 0), fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC)
+        gray = cv2.cvtColor(up, cv2.COLOR_BGR2GRAY)
+        clahe_g = cv2.createCLAHE(clipLimit=3.5, tileGridSize=(8, 8)).apply(gray)
+        blur = cv2.GaussianBlur(clahe_g, (0, 0), 2.0)
+        sharp_g = cv2.addWeighted(clahe_g, 1.8, blur, -0.8, 0)
+        clahe_bgr = cv2.cvtColor(clahe_g, cv2.COLOR_GRAY2BGR)
+        sharp_bgr = cv2.cvtColor(sharp_g, cv2.COLOR_GRAY2BGR)
+        sharp_inv_bgr = cv2.cvtColor(255 - sharp_g, cv2.COLOR_GRAY2BGR)
+        return up, clahe_bgr, sharp_bgr, sharp_inv_bgr
+
+    full_up, _, full_sharp, full_sharp_inv = _build_enhanced(bow_crop)
+    _, inner_clahe, inner_sharp, _ = _build_enhanced(inner_crop)
 
     candidates = [
-        bow_up,
-        cv2.rotate(bow_up, cv2.ROTATE_90_CLOCKWISE),
-        cv2.rotate(bow_up, cv2.ROTATE_90_COUNTERCLOCKWISE),
-        cv2.rotate(bow_eq, cv2.ROTATE_90_CLOCKWISE),
-        cv2.rotate(bow_eq, cv2.ROTATE_90_COUNTERCLOCKWISE),
+        full_up,
+        cv2.rotate(full_up, cv2.ROTATE_90_CLOCKWISE),
+        cv2.rotate(full_up, cv2.ROTATE_90_COUNTERCLOCKWISE),
+        full_sharp,
+        cv2.rotate(full_sharp, cv2.ROTATE_90_CLOCKWISE),
+        cv2.rotate(full_sharp, cv2.ROTATE_90_COUNTERCLOCKWISE),
+        cv2.rotate(full_sharp, cv2.ROTATE_180),
+        cv2.rotate(full_sharp_inv, cv2.ROTATE_90_CLOCKWISE),
+        cv2.rotate(full_sharp_inv, cv2.ROTATE_90_COUNTERCLOCKWISE),
+        inner_clahe,
+        cv2.rotate(inner_clahe, cv2.ROTATE_90_CLOCKWISE),
+        cv2.rotate(inner_clahe, cv2.ROTATE_90_COUNTERCLOCKWISE),
+        cv2.rotate(inner_sharp, cv2.ROTATE_90_CLOCKWISE),
+        cv2.rotate(inner_sharp, cv2.ROTATE_90_COUNTERCLOCKWISE),
     ]
 
-    detected_tokens: List[str] = []
+    detected: List[Tuple[str, float]] = []
     for cand in candidates:
         try:
             res, _ = ocr(cand)
-            if res:
-                for line in res:
-                    txt = str(line[1]).upper().strip()
-                    cleaned = re.sub(r"[^A-Z0-9\-]", "", txt)
-                    if len(cleaned) >= 3:
-                        detected_tokens.append(cleaned)
+            if not res:
+                continue
+            cand_tokens: List[str] = []
+            cand_confs: List[float] = []
+            for line in res:
+                txt = str(line[1]).upper().strip()
+                conf = float(line[2]) if len(line) > 2 else 0.5
+                cleaned = re.sub(r"[^A-Z0-9\-]", "", txt)
+                if len(cleaned) >= 2:
+                    cand_tokens.append(cleaned)
+                    cand_confs.append(conf)
+                if len(cleaned) >= 3:
+                    detected.append((cleaned, conf))
+                    norm_tok = _ocr_glyph_norm(cleaned)
+                    # Yüksek güvenli birebir marka eşleşmesinde erken çık (hız optimizasyonu)
+                    if conf >= 0.78 and (cleaned in KNOWN_KEY_BRANDS or norm_tok in KNOWN_KEY_BRANDS):
+                        return KNOWN_KEY_BRANDS.get(cleaned) or KNOWN_KEY_BRANDS[norm_tok]
+            # Parçalanmış marka metinlerini birleştir (örn. "BAY" + "TEC" -> "BAYTEC")
+            if len(cand_tokens) >= 2:
+                joined = "".join(cand_tokens)
+                if 4 <= len(joined) <= 14:
+                    avg_c = float(np.mean(cand_confs))
+                    detected.append((joined, avg_c))
+                    norm_j = _ocr_glyph_norm(joined)
+                    if avg_c >= 0.72 and norm_j in KNOWN_KEY_BRANDS:
+                        return KNOWN_KEY_BRANDS[norm_j]
         except Exception:
             continue
 
-    for token in detected_tokens:
+    # 1. Tam veya alt-dize (substring) marka eşleşmesi
+    for token, _ in detected:
+        norm_tok = _ocr_glyph_norm(token)
         if token in KNOWN_KEY_BRANDS:
             return KNOWN_KEY_BRANDS[token]
+        if norm_tok in KNOWN_KEY_BRANDS:
+            return KNOWN_KEY_BRANDS[norm_tok]
         for key_pat, canonical in KNOWN_KEY_BRANDS.items():
-            if len(key_pat) >= 4 and key_pat in token:
+            if len(key_pat) >= 4 and key_pat in norm_tok:
                 return canonical
 
-    best_brand: Optional[str] = None
-    best_score: float = 0.0
-    for token in detected_tokens:
+    # 2. Çoklu görünüm oylamalı bulanık marka eşleştirme
+    brand_stats: Dict[str, Tuple[float, int]] = {}  # canonical -> (max_ratio, vote_count)
+    for token, _ in detected:
+        norm_tok = _ocr_glyph_norm(token)
+        if len(norm_tok) < 3:
+            continue
+        best_for_tok_brand: Optional[str] = None
+        best_for_tok_score: float = 0.0
         for key_pat, canonical in KNOWN_KEY_BRANDS.items():
             if len(key_pat) < 4:
-                continue  # 3 harfli markalar (ITO, BKS, DAF, HOK) yanlış bulanık eşleşmesin
-            score = difflib.SequenceMatcher(None, token, key_pat).ratio()
-            if score > best_score:
-                best_score = score
-                best_brand = canonical
+                continue  # 3 harfli markalar (ITO, BKS, DAF, HOK, DOM, JMA) yanlış bulanık eşleşmesin
+            ratio = difflib.SequenceMatcher(None, norm_tok, key_pat).ratio()
+            if ratio > best_for_tok_score:
+                best_for_tok_score = ratio
+                best_for_tok_brand = canonical
+        if best_for_tok_brand and best_for_tok_score >= 0.64:
+            prev_max, prev_votes = brand_stats.get(best_for_tok_brand, (0.0, 0))
+            brand_stats[best_for_tok_brand] = (
+                max(prev_max, best_for_tok_score),
+                prev_votes + 1,
+            )
 
-    if best_brand and best_score >= 0.72:
-        return best_brand
+    if brand_stats:
+        best_brand, (max_ratio, votes) = max(
+            brand_stats.items(),
+            key=lambda kv: kv[1][0] + min(0.12, kv[1][1] * 0.03),
+        )
+        if max_ratio >= 0.72 or (max_ratio >= 0.66 and votes >= 2 and len(best_brand) >= 5):
+            return best_brand
 
-    if detected_tokens:
-        return detected_tokens[0]
+    # 3. Veritabanında olmayan bilinmeyen markalar için en tutarlı ve yüksek güvenli okuma
+    alpha_counts: Dict[str, Tuple[int, float]] = {}
+    for token, conf in detected:
+        letters = sum(ch.isalpha() for ch in token)
+        if len(token) >= 3 and letters / max(1, len(token)) >= 0.70:
+            cnt, best_c = alpha_counts.get(token, (0, 0.0))
+            alpha_counts[token] = (cnt + 1, max(best_c, conf))
+    if alpha_counts:
+        return max(alpha_counts.items(), key=lambda kv: (kv[1][0], kv[1][1], len(kv[0])))[0]
+
     return None
 
 

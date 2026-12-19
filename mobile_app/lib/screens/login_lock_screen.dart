@@ -401,23 +401,23 @@ class _LoginLockScreenState extends State<LoginLockScreen> {
                   Text(
                     _isRememberedUserMode
                         ? 'Hoş Geldin, ${_rememberedName ?? ""}'
-                        : 'KeyVault',
+                        : 'KeyVault-AI',
                     textAlign: TextAlign.center,
                     style: const TextStyle(
-                      fontSize: 25,
+                      fontSize: 26,
                       fontWeight: FontWeight.w800,
                       color: Colors.white,
-                      letterSpacing: -0.5,
+                      letterSpacing: 0.4,
                     ),
                   ),
-                  const SizedBox(height: 6),
-                  Text(
-                    _isRememberedUserMode
-                        ? 'Devam etmek için yalnızca parolanızı girin'
-                        : 'Güvenli Dijital Anahtar Kasanız',
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(fontSize: 13.5, color: Colors.white60),
-                  ),
+                  if (_isRememberedUserMode) ...[
+                    const SizedBox(height: 6),
+                    const Text(
+                      'Devam etmek için yalnızca parolanızı girin',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(fontSize: 13.5, color: Color(0xFF94A3B8)),
+                    ),
+                  ],
                   const SizedBox(height: 24),
                   if (_errorMessage != null) ...[
                     Container(

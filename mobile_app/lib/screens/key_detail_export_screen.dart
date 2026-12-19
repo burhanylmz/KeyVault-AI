@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import '../services/api_service.dart';
@@ -235,6 +236,35 @@ class _KeyDetailExportScreenState extends State<KeyDetailExportScreen> {
     }
   }
 
+  Future<void> _copyLocksmithSummary() async {
+    final item = widget.item;
+    final depthsText = item.rawDepthsMm
+        .asMap()
+        .entries
+        .map((e) => 'D${e.key + 1}: -${e.value.toStringAsFixed(2)} mm')
+        .join(' | ');
+    final summary = [
+      'KeyVault-AI Anahtarcı Ölçü Özeti',
+      'Anahtar: ${item.keyName}',
+      'Marka / Profil: ${item.profileType}',
+      'Kod / Mod: ${item.bittingCode ?? "Doğrudan Milimetrik (RAW_MODE)"}',
+      'Durum: ${item.macsValid ? "Üretime Uygun" : "Kesim Uyarısı"}',
+      'Diş Derinlikleri: $depthsText',
+    ].join('\n');
+
+    await Clipboard.setData(ClipboardData(text: summary));
+    if (mounted) {
+      ScaffoldMessenger.of(context).hideCurrentSnackBar();
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Anahtarcı ölçü özeti panoya kopyalandı.'),
+          backgroundColor: Color(0xFF0EA5E9),
+          duration: Duration(seconds: 3),
+        ),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final item = widget.item;
@@ -253,6 +283,14 @@ class _KeyDetailExportScreenState extends State<KeyDetailExportScreen> {
         backgroundColor: Colors.transparent,
         elevation: 0,
         actions: [
+          IconButton(
+            onPressed: _copyLocksmithSummary,
+            icon: const Icon(
+              Icons.copy_rounded,
+              color: Color(0xFF38BDF8),
+            ),
+            tooltip: 'Anahtarcı Özetini Kopyala',
+          ),
           IconButton(
             onPressed: _isDeleting ? null : _confirmAndDeleteKey,
             icon: const Icon(
