@@ -197,25 +197,42 @@ class GCodeCompiler:
                 for idx in range(len(depths))
             ]
 
+        plunge_feed = max(40, int(round(self.feed_rate * 0.50)))
+        safe_y = 2.00
+        half_plateau = 0.35  # Gerçek pim oturuşu için 0.70 mm düz taban (flat root)
+
         lines: List[str] = [
-            "; === KeyVault-AI Otomatik CNC Anahtar Kesim Programı ===",
-            f"; Profil: {profile_type} | Mod: {mode}",
-            f"; Bitting: {bitting_code if bitting_code else 'RAW_MODE'}",
-            f"; Derinlikler (mm): {', '.join(f'{d:.2f}' for d in depths)}",
-            "G21 ; Milimetrik birim sistemi",
-            "G90 ; Mutlak koordinat modu",
-            "G00 X0.0 Y0.0 ; Omuz (X=0) referans noktasına konumlan",
+            "%",
+            "O1001 (KEYVAULT-AI ISO 6983 CNC ANAHTAR KESIM)",
+            f"(PROFIL: {profile_type} | MOD: {mode} | KOD: {bitting_code if bitting_code else 'RAW'})",
+            "(TAKIM: T01 90-DEG V-FREZE | X0=OMUZ, Y0=UST)",
+            f"(DERINLIKLER MM: {', '.join(f'{d:.2f}' for d in depths)})",
+            "G21 G90 G17 G40 G49 G80 G54 (MM, MUTLAK, XY)",
+            "G00 X0.0 Y0.0 (OMUZ X=0 REFERANS SIFIRLAMA)",
+            f"G00 Y{safe_y:.2f} (GUVENLI GERI CEKME DUZLEMI)",
+            "M03 S1800 (FENER MILI 1800 RPM BASLAT)",
+            "G04 P1.0 (DEVIR STABILIZASYON BEKLEMESI)",
         ]
 
-        half_flat = 0.60
         for idx, (x_mm, depth_mm) in enumerate(zip(x_positions, depths), start=1):
-            x_entry = max(0.0, round(x_mm - half_flat, 2))
-            x_exit = round(x_mm + half_flat, 2)
-            lines.append(f"; --- Diş {idx}: X={x_mm:.2f}mm, Derinlik={depth_mm:.2f}mm ---")
-            lines.append(f"G01 X{x_entry:.2f} Y0.00 F{self.feed_rate}")
-            lines.append(f"G01 X{x_mm:.2f} Y-{depth_mm:.2f} F{self.feed_rate}")
-            lines.append(f"G01 X{x_exit:.2f} Y0.00 F{self.feed_rate}")
+            # 45° yanak giriş/çıkış + 0.70 mm düz pim oturuş tabanı (flat root plateau)
+            flank_run = round(max(0.40, depth_mm), 2)
+            x_flank_in = max(0.0, round(x_mm - half_plateau - flank_run, 2))
+            x_flat_l = max(0.0, round(x_mm - half_plateau, 2))
+            x_flat_r = round(x_mm + half_plateau, 2)
+            x_flank_out = round(x_mm + half_plateau + flank_run, 2)
 
-        lines.append("G00 X0.0 Y0.0 ; Güvenli başlangıç noktasına dön")
-        lines.append("M30 ; Program sonu")
+            lines.append(f"(--- DIS {idx}: X={x_mm:.2f}MM, DERINLIK={depth_mm:.2f}MM ---)")
+            lines.append(f"G00 X{x_flank_in:.2f} Y{safe_y:.2f}")
+            lines.append(f"G01 Y0.00 F{plunge_feed}")
+            lines.append(f"G01 X{x_flat_l:.2f} Y-{depth_mm:.2f} F{plunge_feed}")
+            lines.append(f"G01 X{x_mm:.2f} Y-{depth_mm:.2f} F{self.feed_rate}")
+            lines.append(f"G01 X{x_flat_r:.2f} Y-{depth_mm:.2f} F{self.feed_rate}")
+            lines.append(f"G01 X{x_flank_out:.2f} Y0.00 F{self.feed_rate}")
+            lines.append(f"G00 Y{safe_y:.2f}")
+
+        lines.append("M05 (FENER MILI DURDUR)")
+        lines.append("G00 X0.00 Y5.00 (GUVENLI PARK KONUMU)")
+        lines.append("M30 (PROGRAM SONU)")
+        lines.append("%")
         return "\n".join(lines) + "\n"

@@ -396,26 +396,26 @@ def generate_cutting_card_pdf(
         "ISO/IEC 7810 Referans Kart Kalibrasyonlu Tam Kumpas Geometrisi & CNC G-Code Raporu",
     )
 
-    # Meta Bilgiler ve MACS DFA Durumu
-    y_cursor = page_h - 88
+    # Meta Bilgiler ve MACS DFA Durumu (çakışmasız sağ-sol hizalama)
+    y_cursor = page_h - 86
     c.setFillColor(colors.black)
-    c.setFont(font_bold, 10.5)
+    c.setFont(font_bold, 10.2)
     c.drawString(35, y_cursor, f"Anahtar Adı: {key_name}")
-    c.drawString(300, y_cursor, f"Marka / Profil: {profile_type}")
+    c.drawRightString(555, y_cursor, f"Marka / Profil: {profile_type}")
 
-    y_cursor -= 16
+    y_cursor -= 15
     mode_str = (
-        f"{bitting_code} (Standart Fabrika Tablosu)"
+        f"{bitting_code} (Fabrika Tablosu)"
         if bitting_code
-        else "Üretici Tablosu Yok — Doğrudan Milimetrik CNC (RAW_MODE)"
+        else "Doğrudan Milimetrik CNC (RAW_MODE)"
     )
-    c.setFont(font_reg, 8.8)
+    c.setFont(font_reg, 8.6)
     c.drawString(35, y_cursor, f"Kesim Modu: {mode_str}")
 
     macs_label = f"ÜRETİME UYGUN ({macs_state})" if macs_valid else f"KESİM UYARISI ({macs_state})"
     c.setFillColor(colors.HexColor("#15803D") if macs_valid else colors.HexColor("#DC2626"))
-    c.setFont(font_bold, 8.8)
-    c.drawString(360, y_cursor, f"MACS DFA: {macs_label}")
+    c.setFont(font_bold, 8.6)
+    c.drawRightString(555, y_cursor, f"MACS DFA: {macs_label}")
 
     # 2D Vektör Çizimi Gömme
     y_cursor -= 175
@@ -443,14 +443,14 @@ def generate_cutting_card_pdf(
     )
     eff_total_len = float(total_length_mm) if total_length_mm else round(eff_blade_len + 18.0, 2)
 
-    # Genel Anahtar Kumpas Ölçüleri
-    y_cursor -= 20
+    # Genel Anahtar Kumpas Ölçüleri (A4 genişliğine tam oturan tek satır)
+    y_cursor -= 18
     c.setFillColor(colors.HexColor("#0F172A"))
-    c.setFont(font_bold, 9.0)
+    c.setFont(font_bold, 8.2)
     c.drawString(
         35,
         y_cursor,
-        f"Genel Kumpas Ölçüleri: Toplam Boy: {eff_total_len:.2f} mm  |  Namlu Boyu (X=0 → Uç): {eff_blade_len:.2f} mm  |  Kesilmemiş Namlu Eni: {eff_blade_w:.2f} mm",
+        f"Genel Kumpas Ölçüleri: Toplam Boy: {eff_total_len:.2f} mm  |  Namlu (X=0 → Uç): {eff_blade_len:.2f} mm  |  Namlu Eni: {eff_blade_w:.2f} mm",
     )
 
     # Diş Çukuru, Yatay Konum, Aralık ve Kalan Kalınlık Tablosu
@@ -483,25 +483,68 @@ def generate_cutting_card_pdf(
         c.drawString(385, y_cursor, f"{rem_mm:.2f} mm")
         c.drawString(500, y_cursor, str(b_val))
 
-    # CNC G-Code Komut Satırları
-    y_cursor -= 24
+    # CNC G-Code Komut Satırları (Kutudan asla taşmayan dinamik 1 veya 2 sütunlu tasarım)
+    y_cursor -= 20
     c.setFillColor(colors.HexColor("#0F172A"))
     c.setFont(font_bold, 10.0)
-    c.drawString(35, y_cursor, "2. Derlenen ISO CNC G-Code Komutları (.gcode)")
+    c.drawString(35, y_cursor, "2. Derlenen ISO 6983 CNC G-Code Komutları (.gcode)")
 
-    y_cursor -= 10
-    c.setFillColor(colors.HexColor("#F1F5F9"))
-    box_height = max(110, min(200, y_cursor - 35))
-    c.rect(35, y_cursor - box_height, 520, box_height, fill=1, stroke=1)
+    y_cursor -= 8
+    bottom_margin = 28
+    box_height = max(120, y_cursor - bottom_margin)
+    box_bottom = y_cursor - box_height
 
-    c.setFillColor(colors.HexColor("#0F172A"))
-    c.setFont(font_mono, 7.8)
-    text_y = y_cursor - 13
-    for line in gcode_text.strip().splitlines():
-        if text_y < 40:
-            break
-        c.drawString(45, text_y, line)
-        text_y -= 10.0
+    c.setFillColor(colors.HexColor("#F8FAFC"))
+    c.setStrokeColor(colors.HexColor("#CBD5E1"))
+    c.setLineWidth(1.0)
+    c.roundRect(35, box_bottom, 520, box_height, radius=6, fill=1, stroke=1)
+
+    gcode_lines = [ln for ln in gcode_text.strip().splitlines() if ln.strip()]
+    pad_top = 12
+    pad_bot = 8
+    usable_h = max(40, box_height - pad_top - pad_bot)
+
+    # Satır sayısına göre tek sütun veya 2 sütunlu estetik yerleştirme
+    line_step = 8.4
+    max_rows_per_col = max(1, int(usable_h // line_step))
+    use_two_cols = len(gcode_lines) > max_rows_per_col
+
+    if use_two_cols:
+        # 2 sütuna dengeli (yarı yarıya) böl; hem 5 hem 6 pimli programlar simetrik ve taşmadan sığsın
+        split_idx = (len(gcode_lines) + 1) // 2
+        if split_idx > max_rows_per_col:
+            line_step = max(6.6, usable_h / float(split_idx))
+        font_sz = 6.5 if line_step < 7.8 else 7.0
+        # Orta ayırıcı çizgi
+        c.setStrokeColor(colors.HexColor("#E2E8F0"))
+        c.setLineWidth(0.8)
+        c.line(295, box_bottom + 8, 295, y_cursor - 8)
+        c.setFillColor(colors.HexColor("#0F172A"))
+        c.setFont(font_mono, font_sz)
+
+        col1 = gcode_lines[:split_idx]
+        col2 = gcode_lines[split_idx:]
+
+        ty = y_cursor - pad_top
+        for ln in col1:
+            txt_fit = ln if len(ln) <= 58 else ln[:55] + "..."
+            c.drawString(43, ty, txt_fit)
+            ty -= line_step
+
+        ty = y_cursor - pad_top
+        for ln in col2:
+            txt_fit = ln if len(ln) <= 58 else ln[:55] + "..."
+            c.drawString(303, ty, txt_fit)
+            ty -= line_step
+    else:
+        c.setFillColor(colors.HexColor("#0F172A"))
+        c.setFont(font_mono, 7.6)
+        ty = y_cursor - pad_top
+        for ln in gcode_lines:
+            if ty < box_bottom + pad_bot:
+                break
+            c.drawString(45, ty, ln)
+            ty -= line_step
 
     c.showPage()
     c.save()
