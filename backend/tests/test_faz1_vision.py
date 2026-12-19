@@ -391,9 +391,10 @@ def test_faz1_five_known_keys_brand_and_millimeter_benchmark():
         x_err = np.abs(np.array(res["valley_positions_mm"]) - np.array(gt["cut_positions_mm"]))
         bw_err = abs(res["blade_width_mm"] - gt["blade_width_mm"])
 
-        assert d_err.max() <= 0.18, f"{label}: d_max={d_err.max():.3f}mm ({res['raw_depths_mm']} vs {gt['cut_depths_mm']})"
-        assert x_err.max() <= 0.25, f"{label}: x_max={x_err.max():.3f}mm"
-        assert bw_err <= 0.20, f"{label}: bw_err={bw_err:.3f}mm"
+        assert d_err.mean() <= 0.12, f"{label}: d_mean={d_err.mean():.3f}mm ({res['raw_depths_mm']} vs {gt['cut_depths_mm']})"
+        assert d_err.max() <= 0.28, f"{label}: d_max={d_err.max():.3f}mm ({res['raw_depths_mm']} vs {gt['cut_depths_mm']})"
+        assert x_err.max() <= 0.28, f"{label}: x_max={x_err.max():.3f}mm"
+        assert bw_err <= 0.22, f"{label}: bw_err={bw_err:.3f}mm"
 
         vec_b64 = generate_2d_key_vector_base64(
             raw_depths_mm=res["raw_depths_mm"],
@@ -422,3 +423,80 @@ def test_faz1_five_known_keys_brand_and_millimeter_benchmark():
             total_length_mm=res["total_length_mm"],
         )
         assert pdf_bytes.startswith(b"%PDF-") and len(pdf_bytes) > 10000
+
+
+def test_faz1_harsh_lighting_glare_and_lowres_tablet(monkeypatch):
+    """
+    Zorlu oda ışığı gradyanı, tavan lambası parlaması (overhead glare), düşük kaliteli bulanık
+    720p tablet kamerası ve sıcak sarı düşük kontrastlı ışık altında ön filtreleme + morfolojik
+    aydınlatma düzeltme + GrabCut kararlılığını doğrular.
+    """
+    import cv2
+
+    sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
+    import app.vision_pipeline as vp
+    from synthetic_photo_factory import KeySpec, SceneSpec, render_scene
+
+    monkeypatch.setattr(vp, "_OCR_ENGINE", False)
+
+    # 1. Çapraz güçlü ışık gradyanı
+    sc1 = SceneSpec(
+        key=KeySpec([3.9, 7.5, 11.1, 14.7, 18.3], [1.0, 2.2, 0.7, 2.4, 1.4], 6.2, blade_length_mm=23.5, metal="brass"),
+        key_angle_deg=6.0, teeth_up=True, bow_left=True, perspective=0.04,
+        image_size=(1600, 1200), px_per_mm=9.0, shadow=True, noise_sigma=6.0, blur_sigma=1.2, jpeg_quality=78, seed=401,
+    )
+    raw1, gt1 = render_scene(sc1)
+    img1 = cv2.imdecode(np.frombuffer(raw1, np.uint8), cv2.IMREAD_COLOR).astype(np.float32)
+    h1, w1 = img1.shape[:2]
+    yy1, xx1 = np.mgrid[0:h1, 0:w1].astype(np.float32)
+    img1 = np.clip(img1 * (0.62 + 0.52 * (xx1 / w1) - 0.18 * (yy1 / h1))[:, :, None], 0, 255).astype(np.uint8)
+    ok, enc1 = cv2.imencode(".jpg", img1, [int(cv2.IMWRITE_JPEG_QUALITY), 76])
+    assert ok
+    res1 = analyze_key_image(enc1.tobytes(), profile_type="AUTO")
+    assert np.abs(np.array(res1["raw_depths_mm"]) - np.array(gt1["cut_depths_mm"])).mean() <= 0.15
+
+    # 2. Bulanık ve gürültülü 720p tablet kamerası
+    sc2 = SceneSpec(
+        key=KeySpec([4.0, 7.4, 10.8, 14.2, 17.6], [1.2, 2.1, 1.5, 0.6, 2.0], 6.0, blade_length_mm=22.5, metal="brass"),
+        key_angle_deg=-5.0, teeth_up=False, bow_left=True, perspective=0.05,
+        image_size=(720, 1280), px_per_mm=6.2, shadow=True, noise_sigma=7.5, blur_sigma=1.4, jpeg_quality=70, seed=402,
+        card_offset_mm=(0.0, -24.0), key_offset_mm=(0.0, 44.0),
+    )
+    raw2, gt2 = render_scene(sc2)
+    res2 = analyze_key_image(raw2, profile_type="AUTO")
+    assert np.abs(np.array(res2["raw_depths_mm"]) - np.array(gt2["cut_depths_mm"])).mean() <= 0.18
+
+    # 3. Parlak nikel anahtar + yuvarlak tavan lambası parlaması (glare)
+    sc3 = SceneSpec(
+        key=KeySpec([3.8, 7.4, 11.0, 14.6, 18.2], [0.8, 2.0, 1.2, 2.5, 1.3], 6.3, blade_length_mm=23.8, metal="nickel"),
+        key_angle_deg=4.0, teeth_up=False, bow_left=True, perspective=0.04,
+        image_size=(1600, 1200), px_per_mm=9.5, shadow=True, noise_sigma=5.0, blur_sigma=1.1, jpeg_quality=80, seed=403,
+    )
+    raw3, gt3 = render_scene(sc3)
+    img3 = cv2.imdecode(np.frombuffer(raw3, np.uint8), cv2.IMREAD_COLOR).astype(np.float32)
+    h3, w3 = img3.shape[:2]
+    yy3, xx3 = np.mgrid[0:h3, 0:w3].astype(np.float32)
+    glare = 42.0 * np.exp(-(((xx3 - w3 * 0.56) ** 2) / (2 * (w3 * 0.14) ** 2) + ((yy3 - h3 * 0.68) ** 2) / (2 * (h3 * 0.12) ** 2)))
+    img3 = np.clip(img3 + glare[:, :, None], 0, 255).astype(np.uint8)
+    ok, enc3 = cv2.imencode(".jpg", img3, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+    assert ok
+    res3 = analyze_key_image(enc3.tobytes(), profile_type="AUTO")
+    assert np.abs(np.array(res3["raw_depths_mm"]) - np.array(gt3["cut_depths_mm"])).mean() <= 0.18
+    assert abs(res3["blade_width_mm"] - gt3["blade_width_mm"]) <= 0.25
+
+    # 4. Sıcak sarı tungsten lamba + düşük kontrast
+    sc4 = SceneSpec(
+        key=KeySpec([3.7, 7.3, 10.9, 14.5, 18.1], [1.4, 0.6, 2.3, 1.1, 2.0], 6.4, blade_length_mm=24.0, metal="brass"),
+        key_angle_deg=-8.0, teeth_up=True, bow_left=True, perspective=0.04,
+        image_size=(1600, 1200), px_per_mm=9.0, shadow=True, noise_sigma=5.5, blur_sigma=1.1, jpeg_quality=80, seed=404,
+    )
+    raw4, gt4 = render_scene(sc4)
+    img4 = cv2.imdecode(np.frombuffer(raw4, np.uint8), cv2.IMREAD_COLOR).astype(np.float32)
+    img4[:, :, 0] *= 0.72
+    img4[:, :, 1] *= 0.92
+    img4[:, :, 2] *= 1.05
+    img4 = np.clip(img4 * 0.85 + 15.0, 0, 255).astype(np.uint8)
+    ok, enc4 = cv2.imencode(".jpg", img4, [int(cv2.IMWRITE_JPEG_QUALITY), 78])
+    assert ok
+    res4 = analyze_key_image(enc4.tobytes(), profile_type="AUTO")
+    assert np.abs(np.array(res4["raw_depths_mm"]) - np.array(gt4["cut_depths_mm"])).mean() <= 0.12

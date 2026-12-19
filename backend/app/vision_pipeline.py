@@ -209,21 +209,73 @@ def _lab_fg_score(
         )
         bg_mask = dist0 <= max(14.0, float(np.percentile(dist0, 45)))
 
-    ys, xs = np.where(bg_mask)
-    if len(xs) < 10:
+    # 2 turlu IRLS 2D Kuadratik Aydınlatma Yüzeyi (1, x, y, x^2, xy, y^2):
+    # Hem doğrusal pencere ışığı gradyanını hem de yuvarlak tavan lambası parlamasını / tablet gölgesini modelleyip çıkarır.
+    sx_n = np.arange(sw, dtype=np.float32) / float(sw)
+    sy_n = np.arange(sh, dtype=np.float32) / float(sh)
+    gxx, gyy = np.meshgrid(sx_n, sy_n)
+
+    def _fit_quad_small(mask_2d: np.ndarray) -> Tuple[np.ndarray, List[np.ndarray]]:
+        ys_m, xs_m = np.where(mask_2d)
+        if len(xs_m) < 20:
+            return np.zeros_like(small), []
+        x_v = xs_m.astype(np.float32) / float(sw)
+        y_v = ys_m.astype(np.float32) / float(sh)
+        A_q = np.column_stack([x_v, y_v, x_v * x_v, x_v * y_v, y_v * y_v, np.ones_like(x_v)])
+        surf_s = np.zeros_like(small)
+        coefs: List[np.ndarray] = []
+        for ch_i in range(3):
+            coef, _, _, _ = np.linalg.lstsq(A_q, small[ys_m, xs_m, ch_i], rcond=None)
+            coefs.append(coef)
+            surf_s[:, :, ch_i] = (
+                coef[0] * gxx
+                + coef[1] * gyy
+                + coef[2] * (gxx * gxx)
+                + coef[3] * (gxx * gyy)
+                + coef[4] * (gyy * gyy)
+                + coef[5]
+            )
+        return surf_s, coefs
+
+    # 1. tur: kaba arka plan maskesi ile ilk yüzey; 2. tur: parlama kubbesi dahil masanın %78'ini kapsayan IRLS rafinasyonu
+    surf1, coefs = _fit_quad_small(bg_mask)
+    if coefs:
+        r_dL = small[:, :, 0] - surf1[:, :, 0]
+        r_da = small[:, :, 1] - surf1[:, :, 1]
+        r_db = small[:, :, 2] - surf1[:, :, 2]
+        res1 = np.sqrt(r_dL**2 + 1.5 * (r_da**2 + r_db**2))
+        if valid_mask is not None:
+            v_bool = small_mask > 0
+            r_valid = res1[v_bool]
+            if len(r_valid) >= 24:
+                thr2 = max(18.0, min(42.0, float(np.percentile(r_valid, 78))))
+                bg_mask2 = v_bool & (res1 <= thr2)
+                _, coefs2 = _fit_quad_small(bg_mask2)
+                if coefs2:
+                    coefs = coefs2
+        else:
+            thr2 = max(18.0, min(38.0, float(np.percentile(res1, 62))))
+            bg_mask2 = res1 <= thr2
+            _, coefs2 = _fit_quad_small(bg_mask2)
+            if coefs2:
+                coefs = coefs2
+
+    if not coefs:
         dL = lab[:, :, 0] - bg_l
         da = lab[:, :, 1] - bg_a
         db = lab[:, :, 2] - bg_b
         return np.sqrt(dL**2 + 2.2 * (da**2 + db**2))
 
-    A = np.column_stack([xs / float(small.shape[1]), ys / float(small.shape[0]), np.ones_like(xs)])
     bg_plane = np.zeros_like(lab)
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
     xn = xx / float(w)
     yn = yy / float(h)
+    xn2 = xn * xn
+    xnyn = xn * yn
+    yn2 = yn * yn
     for ch in range(3):
-        coef, _, _, _ = np.linalg.lstsq(A, small[ys, xs, ch], rcond=None)
-        bg_plane[:, :, ch] = coef[0] * xn + coef[1] * yn + coef[2]
+        c_ = coefs[ch]
+        bg_plane[:, :, ch] = c_[0] * xn + c_[1] * yn + c_[2] * xn2 + c_[3] * xnyn + c_[4] * yn2 + c_[5]
 
     dL = lab[:, :, 0] - bg_plane[:, :, 0]
     da = lab[:, :, 1] - bg_plane[:, :, 1]
@@ -623,7 +675,50 @@ def _find_key_contour_in_metric(
     k_sz = max(5, int(round(ppm * 1.0)) | 1)
     k_cl = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_sz, k_sz))
 
-    # Geçiş 1: Lab + Canny (parlak nikel/pirinç anahtarlar için en iyi)
+    # Geçiş 0: Yerel Morfolojik Aydınlatma Yüzeyi (28mm Closing/Opening + Lab renk farkı)
+    # Tavan lambası parlamasını, çapraz ışık kubbelerini ve tablet gölgesini piksel bazında siler!
+    try:
+        lab_m = cv2.cvtColor(metric_img, cv2.COLOR_BGR2LAB).astype(np.float32)
+        ds = max(1, int(round(ppm / 1.2)))
+        sh_m, sw_m = max(16, h // ds), max(16, w // ds)
+        s_valid = cv2.resize(valid_mask, (sw_m, sh_m), interpolation=cv2.INTER_NEAREST) > 0
+        s_lab = cv2.resize(lab_m, (sw_m, sh_m), interpolation=cv2.INTER_AREA)
+        if int(np.sum(s_valid)) >= 64:
+            desk_med = np.median(s_lab[s_valid], axis=0)
+            s_fill = s_lab.copy()
+            s_fill[~s_valid] = desk_med
+            k_bg_sz = max(21, int(round(28.0 * (ppm / ds))) | 1)
+            k_bg = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_bg_sz, k_bg_sz))
+            if float(desk_med[0]) >= 105.0:
+                bg_l_s = cv2.GaussianBlur(cv2.morphologyEx(s_fill[:, :, 0], cv2.MORPH_CLOSE, k_bg), (0, 0), 3.0)
+                bg_l_full = cv2.resize(bg_l_s, (w, h), interpolation=cv2.INTER_LINEAR)
+                dL_loc = np.maximum(0.0, bg_l_full - lab_m[:, :, 0])
+            else:
+                bg_l_s = cv2.GaussianBlur(cv2.morphologyEx(s_fill[:, :, 0], cv2.MORPH_OPEN, k_bg), (0, 0), 3.0)
+                bg_l_full = cv2.resize(bg_l_s, (w, h), interpolation=cv2.INTER_LINEAR)
+                dL_loc = np.maximum(0.0, lab_m[:, :, 0] - bg_l_full)
+            bg_a_full = cv2.resize(cv2.GaussianBlur(s_fill[:, :, 1], (0, 0), 8.0), (w, h), interpolation=cv2.INTER_LINEAR)
+            bg_b_full = cv2.resize(cv2.GaussianBlur(s_fill[:, :, 2], (0, 0), 8.0), (w, h), interpolation=cv2.INTER_LINEAR)
+            loc_score = np.sqrt(
+                dL_loc**2
+                + 2.2 * ((lab_m[:, :, 1] - bg_a_full) ** 2 + (lab_m[:, :, 2] - bg_b_full) ** 2)
+            )
+            v_loc = loc_score[valid_mask > 0]
+            loc_med = float(np.median(v_loc))
+            loc_mad = float(np.median(np.abs(v_loc - loc_med))) + 1.0
+            loc_thr = max(14.0, min(28.0, loc_med + 4.5 * loc_mad))
+            fg0 = cv2.bitwise_and((loc_score > loc_thr).astype(np.uint8) * 255, valid_mask)
+            fg0 = cv2.morphologyEx(fg0, cv2.MORPH_CLOSE, k_cl, iterations=1)
+            cnt0, _ = _pick_best_key_contour(fg0, card_center, ppm)
+            if cnt0 is not None:
+                a0_mm2 = cv2.contourArea(cnt0) / (ppm * ppm)
+                r0 = cv2.minAreaRect(cnt0)
+                if a0_mm2 >= 220.0 and max(r0[1]) / ppm >= 28.0:
+                    return cnt0
+    except Exception:
+        pass
+
+    # Geçiş 1: Lab + Canny (parlak nikel/pirinç anahtarlar için)
     gray = cv2.cvtColor(metric_img, cv2.COLOR_BGR2GRAY)
     edges = cv2.Canny(cv2.GaussianBlur(gray, (5, 5), 0), 28, 90)
     edges_d = cv2.dilate(edges, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)), iterations=1)
@@ -740,42 +835,87 @@ def _segment_and_extract_edges(
     crop: np.ndarray, ppm: float
 ) -> Tuple[np.ndarray, np.ndarray, int, int, np.ndarray, np.ndarray, np.ndarray]:
     """
-    Hizalanmış anahtar ROI üzerinde:
-    - Kenar aykırı değerlerinden arındırılmış Lab arka plan + Canny ile bağlantılı silüet çıkarır
-      (parlak nikel/gümüş anahtarlar asla bölünmez).
-    - Her sütunda yönlü dikey gradyan (dy_dist) ve 3 noktalı parabolik alt-piksel enterpolasyonla
-      düşen gölgeyi tamamen temizler.
+    Hizalanmış anahtar ROI üzerinde 4 aşamalı ışık/gölge-dirençli ön filtreleme ve kenar çıkarımı:
+    1. Kenar-koruyucu Bilateral gürültü giderme (düşük kaliteli tablet kamera gürültüsünü temizler).
+    2. Dış çerçeve piksellerine 2D kuadratik arka plan yüzeyi (L, a, b) uydurma — tavan lambası
+       parlama kubbelerini, çapraz oda ışığını ve tablet gölgesini tamamen düzler.
+    3. Işığı düzlenmiş görüntüde gölge-baskılamalı GrabCut + merkez-öncelikli kontur seçimi ile
+       kusursuz anahtar kalıbı çıkarır.
+    4. Yönlü dikey gradyan (dy_dist) ve parabolik alt-piksel enterpolasyonla diş profilini kilitler.
     Dönüş: (raw_mask, solid, x0, x1, y_top, y_bot, dx_dist)
     """
     ch_, cw_ = crop.shape[:2]
-    lab = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB).astype(np.float32)
-    b_px = np.concatenate(
-        [
-            lab[:4, :, :].reshape(-1, 3),
-            lab[-4:, :, :].reshape(-1, 3),
-            lab[:, :4, :].reshape(-1, 3),
-            lab[:, -4:, :].reshape(-1, 3),
-        ],
-        axis=0,
-    )
+    # 1. Kenar koruyucu ince gürültü temizleme (0.7mm dar diş diplerini yuvarlamadan ISO gürültüsünü siler)
+    crop_clean = cv2.bilateralFilter(crop, d=5, sigmaColor=18, sigmaSpace=14)
+    lab = cv2.cvtColor(crop_clean, cv2.COLOR_BGR2LAB).astype(np.float32)
+
+    # 2. Dış çerçeve (5 px halka) üzerinde 2D Kuadratik Arka Plan Yüzeyi uydurma
+    bw_strip = max(3, min(6, min(ch_, cw_) // 12))
+    border_mask = np.zeros((ch_, cw_), dtype=bool)
+    border_mask[:bw_strip, :] = True
+    border_mask[-bw_strip:, :] = True
+    border_mask[:, :bw_strip] = True
+    border_mask[:, -bw_strip:] = True
+
+    by_i, bx_i = np.where(border_mask)
+    b_px = lab[by_i, bx_i]
     bg0 = np.median(b_px, axis=0)
-    b_d0 = np.sqrt((b_px[:, 0] - bg0[0]) ** 2 + 2.0 * ((b_px[:, 1] - bg0[1]) ** 2 + (b_px[:, 2] - bg0[2]) ** 2))
-    inliers = b_px[b_d0 <= float(np.percentile(b_d0, 80))]
-    bg = np.median(inliers, axis=0) if len(inliers) > 10 else bg0
-    b_ref = inliers if len(inliers) > 10 else b_px
-
-    dL = lab[:, :, 0] - bg[0]
-    da = lab[:, :, 1] - bg[1]
-    db = lab[:, :, 2] - bg[2]
-    dist = np.sqrt(dL**2 + 2.5 * (da**2 + db**2))
-    b_dist = np.sqrt(
-        (b_ref[:, 0] - bg[0]) ** 2 + 2.5 * ((b_ref[:, 1] - bg[1]) ** 2 + (b_ref[:, 2] - bg[2]) ** 2)
+    b_d0 = np.sqrt(
+        (b_px[:, 0] - bg0[0]) ** 2
+        + 2.0 * ((b_px[:, 1] - bg0[1]) ** 2 + (b_px[:, 2] - bg0[2]) ** 2)
     )
+    keep = b_d0 <= max(12.0, float(np.percentile(b_d0, 82)))
+    if int(np.sum(keep)) < 24:
+        keep = np.ones(len(bx_i), dtype=bool)
 
-    thr_lo = max(12.0, min(26.0, float(np.percentile(b_dist, 95)) + 8.0))
-    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    bx_k = bx_i[keep].astype(np.float32) / float(cw_)
+    by_k = by_i[keep].astype(np.float32) / float(ch_)
+    A_b = np.column_stack([bx_k, by_k, bx_k * bx_k, bx_k * by_k, by_k * by_k, np.ones_like(bx_k)])
+
+    yy, xx = np.mgrid[0:ch_, 0:cw_].astype(np.float32)
+    xn = xx / float(cw_)
+    yn = yy / float(ch_)
+    xn2, xnyn, yn2 = xn * xn, xn * yn, yn * yn
+
+    bg_surf = np.zeros_like(lab)
+    for ch_i in range(3):
+        coef, _, _, _ = np.linalg.lstsq(A_b, lab[by_i[keep], bx_i[keep], ch_i], rcond=None)
+        bg_surf[:, :, ch_i] = (
+            coef[0] * xn
+            + coef[1] * yn
+            + coef[2] * xn2
+            + coef[3] * xnyn
+            + coef[4] * yn2
+            + coef[5]
+        )
+
+    dL = lab[:, :, 0] - bg_surf[:, :, 0]
+    da = lab[:, :, 1] - bg_surf[:, :, 1]
+    db = lab[:, :, 2] - bg_surf[:, :, 2]
+    chroma = np.sqrt(da**2 + db**2)
+    dist = np.sqrt(dL**2 + 2.5 * (da**2 + db**2))
+
+    b_dist = dist[by_i[keep], bx_i[keep]]
+    b_p95 = float(np.percentile(b_dist, 95))
+    thr_lo = max(12.0, min(26.0, b_p95 + 7.5))
+
+    # Işığı düzlenmiş (stüdyo kutusu gibi homojen zeminli) BGR görüntü — GrabCut ve Canny için
+    lab_flat = lab.copy()
+    lab_flat[:, :, 0] = np.clip(215.0 + dL, 0.0, 255.0)
+    lab_flat[:, :, 1] = np.clip(128.0 + da, 0.0, 255.0)
+    lab_flat[:, :, 2] = np.clip(128.0 + db, 0.0, 255.0)
+    crop_flat = cv2.cvtColor(lab_flat.astype(np.uint8), cv2.COLOR_LAB2BGR)
+
+    gray = cv2.cvtColor(crop_flat, cv2.COLOR_BGR2GRAY)
     g_blur = cv2.GaussianBlur(gray, (3, 3), 0.7)
-    edges = cv2.Canny(g_blur, 25, 80)
+    # Gürültüye duyarlı adaptif Canny (tablet kamera gürültüsünü arka planda patlatmaz)
+    gx_f = cv2.Sobel(g_blur, cv2.CV_32F, 1, 0, ksize=3)
+    gy_f = cv2.Sobel(g_blur, cv2.CV_32F, 0, 1, ksize=3)
+    g_mag = np.sqrt(gx_f**2 + gy_f**2)
+    b_grad_p95 = float(np.percentile(g_mag[border_mask], 95))
+    canny_lo = max(25.0, min(70.0, b_grad_p95 * 1.35))
+    canny_hi = max(75.0, min(160.0, canny_lo * 2.5))
+    edges = cv2.Canny(g_blur, canny_lo, canny_hi)
     edges_d = cv2.dilate(edges, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)), iterations=1)
 
     raw_fg = (dist > thr_lo).astype(np.uint8) * 255
@@ -786,25 +926,79 @@ def _segment_and_extract_edges(
     if not cnts:
         raise DimpleKeyHardwareError("Anahtar silüeti ayrıştırılamadı.")
 
-    interior = [
-        c
-        for c in cnts
-        if cv2.contourArea(c) > 50
-        and not (
-            cv2.boundingRect(c)[0] <= 1
-            or cv2.boundingRect(c)[1] <= 1
-            or cv2.boundingRect(c)[0] + cv2.boundingRect(c)[2] >= cw_ - 2
-            or cv2.boundingRect(c)[1] + cv2.boundingRect(c)[3] >= ch_ - 2
-        )
-    ]
-    main = max(interior if interior else cnts, key=cv2.contourArea)
+    # Merkezdeki anahtar konturunu seç (köşe parlama/gölge parçalarının anahtarı çalmasını engelle)
+    def _pick_center_contour(contours_list: List[np.ndarray]) -> np.ndarray:
+        interior_c = [
+            c
+            for c in contours_list
+            if cv2.contourArea(c) > 50
+            and not (
+                cv2.boundingRect(c)[0] <= 1
+                or cv2.boundingRect(c)[1] <= 1
+                or cv2.boundingRect(c)[0] + cv2.boundingRect(c)[2] >= cw_ - 2
+                or cv2.boundingRect(c)[1] + cv2.boundingRect(c)[3] >= ch_ - 2
+            )
+        ]
+        pool = interior_c if interior_c else contours_list
+        cx_mid, cy_mid = cw_ * 0.5, ch_ * 0.5
+
+        def _score_c(c: np.ndarray) -> float:
+            area = float(cv2.contourArea(c))
+            bx_, by_, bw_, bh_ = cv2.boundingRect(c)
+            dc = math.hypot((bx_ + bw_ * 0.5) - cx_mid, (by_ + bh_ * 0.5) - cy_mid)
+            return area / (1.0 + dc / max(20.0, cw_ * 0.25))
+
+        return max(pool, key=_score_c)
+
+    main = _pick_center_contour(cnts)
     solid = np.zeros_like(m)
     cv2.drawContours(solid, [main], -1, 255, -1)
+
+    # 3. Gölge-baskılamalı GrabCut kalıp iyileştirme (parlama deliklerini kapatır, yumuşak masa gölgesini atar)
+    area_init = float(cv2.countNonZero(solid))
+    if area_init > 200 and min(ch_, cw_) >= 30:
+        try:
+            k_er = max(3, int(round(1.25 * ppm)) | 1)
+            k_di = max(5, int(round(2.0 * ppm)) | 1)
+            core_fg = cv2.erode(solid, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_er, k_er)))
+            outer_ring = cv2.dilate(solid, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_di, k_di)))
+            core_vals = dist[core_fg > 0]
+            if len(core_vals) >= 40:
+                core_med = float(np.median(core_vals))
+                gc_mask = np.full((ch_, cw_), cv2.GC_PR_BGD, dtype=np.uint8)
+                gc_mask[outer_ring == 0] = cv2.GC_BGD
+                gc_mask[border_mask] = cv2.GC_BGD
+                gc_mask[solid > 0] = cv2.GC_PR_FGD
+                # Renksiz zayıf düşen gölge adaylarını olası arka plana işaretle
+                shadow_cand = (
+                    (solid > 0)
+                    & (core_fg == 0)
+                    & (dL < -4.0)
+                    & (chroma < 3.5)
+                    & (dist < 0.60 * core_med)
+                )
+                gc_mask[shadow_cand] = cv2.GC_PR_BGD
+                gc_mask[(core_fg > 0) & (dist > thr_lo * 0.90)] = cv2.GC_FGD
+
+                if np.any(gc_mask == cv2.GC_FGD) and np.any(gc_mask == cv2.GC_BGD):
+                    bgd_m = np.zeros((1, 65), np.float64)
+                    fgd_m = np.zeros((1, 65), np.float64)
+                    cv2.grabCut(crop_flat, gc_mask, None, bgd_m, fgd_m, 2, cv2.GC_INIT_WITH_MASK)
+                    gc_bin = np.where((gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
+                    gc_cnts, _ = cv2.findContours(gc_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+                    if gc_cnts:
+                        gc_main = _pick_center_contour(gc_cnts)
+                        gc_solid = np.zeros_like(solid)
+                        cv2.drawContours(gc_solid, [gc_main], -1, 255, -1)
+                        area_gc = float(cv2.countNonZero(gc_solid))
+                        if 0.55 * area_init <= area_gc <= 1.20 * area_init:
+                            solid = gc_solid
+        except Exception:
+            pass
 
     dist_s = cv2.GaussianBlur(dist, (3, 3), 0.7)
     dy_dist = cv2.Sobel(dist_s, cv2.CV_32F, 0, 1, ksize=3)
     dx_dist = cv2.Sobel(dist_s, cv2.CV_32F, 1, 0, ksize=3)
-    chroma = np.sqrt(da**2 + db**2)
     chroma_s = cv2.GaussianBlur(chroma, (3, 3), 0.7)
     dy_chroma = cv2.Sobel(chroma_s, cv2.CV_32F, 0, 1, ksize=3)
     dy_gray = np.abs(cv2.Sobel(g_blur, cv2.CV_32F, 0, 1, ksize=3))
@@ -860,7 +1054,7 @@ def _segment_and_extract_edges(
                 ):
                     c_prof = dy_chroma[y_chk:hi, c]
                     pk_c = int(np.argmax(c_prof))
-                    if float(c_prof[pk_c]) >= 4.0:
+                    if float(c_prof[pk_c]) >= 3.2:
                         y_best = float(y_chk + pk_c)
             else:
                 pg = dy_gray[lo:hi, c]
@@ -897,7 +1091,7 @@ def _segment_and_extract_edges(
                 ):
                     c_prof = -dy_chroma[lo : y_chk + 1, c]
                     pk_c = int(np.argmax(c_prof))
-                    if float(c_prof[pk_c]) >= 4.0:
+                    if float(c_prof[pk_c]) >= 3.2:
                         y_best = float(lo + pk_c)
             else:
                 pg = dy_gray[lo:hi, c]
@@ -1129,8 +1323,8 @@ def _extract_aligned_key_metrics(
         roi = cv2.rotate(roi, cv2.ROTATE_180)
         raw_fg, solid, x0, x1, yt, yb, dx_dist = _segment_and_extract_edges(roi, ppm)
 
-    # Düz sırt (spine) hattına hassas hizalama (en fazla 2 tur)
-    for _ in range(2):
+    # Düz sırt (spine) hattına hassas hizalama (yuvarlak baş + ince namlu minAreaRect eğimini ±35°'ye kadar düzeltir)
+    for _ in range(3):
         n_cur = len(yt)
         b0, b1 = int(n_cur * 0.56), int(n_cur * 0.88)
         if b1 <= b0 + 5:
@@ -1147,7 +1341,7 @@ def _extract_aligned_key_metrics(
         s_top, r_top = _fit_edge_res(yt)
         s_bot, r_bot = _fit_edge_res(yb)
         fine_deg = math.degrees(math.atan(s_bot if r_bot < r_top else s_top))
-        if 0.10 < abs(fine_deg) < 15.0:
+        if 0.10 < abs(fine_deg) < 35.0:
             M2 = cv2.getRotationMatrix2D((roi.shape[1] / 2.0, roi.shape[0] / 2.0), fine_deg, 1.0)
             roi = cv2.warpAffine(
                 roi, M2, (roi.shape[1], roi.shape[0]), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE

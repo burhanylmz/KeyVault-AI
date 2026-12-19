@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
 import '../services/api_service.dart';
 
 /// 2 Aşamalı Kamera Tarama Ekranı:
@@ -22,11 +23,16 @@ class CameraScanScreen extends StatefulWidget {
 
 class _CameraScanScreenState extends State<CameraScanScreen> {
   CameraController? _cameraController;
+  final ImagePicker _imagePicker = ImagePicker();
   bool _isCameraInitialized = false;
   bool _isFlashOn = false;
   bool _isAnalyzing = false;
   bool _isSaving = false;
   bool _showVectorTab = false;
+  double _minExposure = 0.0;
+  double _maxExposure = 0.0;
+  double _currentExposure = 0.0;
+  Offset? _focusTapPoint;
 
   Uint8List? _capturedPhotoBytes;
   KeyAnalysisPreview? _previewResult;
@@ -57,26 +63,89 @@ class _CameraScanScreenState extends State<CameraScanScreen> {
   Future<void> _initCamera() async {
     try {
       final cameras = await availableCameras();
-      if (cameras.isNotEmpty) {
-        final backCamera = cameras.firstWhere(
-          (c) => c.lensDirection == CameraLensDirection.back,
-          orElse: () => cameras.first,
-        );
-        _cameraController = CameraController(
+      if (cameras.isEmpty) return;
+      final backCamera = cameras.firstWhere(
+        (c) => c.lensDirection == CameraLensDirection.back,
+        orElse: () => cameras.first,
+      );
+
+      // 720p bulanıklığını önlemek için sensörün desteklediği en yüksek çözünürlüğü seç
+      CameraController? initializedCtrl;
+      for (final preset in const [
+        ResolutionPreset.max,
+        ResolutionPreset.veryHigh,
+        ResolutionPreset.high,
+      ]) {
+        final ctrl = CameraController(
           backCamera,
-          ResolutionPreset.high,
+          preset,
           enableAudio: false,
+          imageFormatGroup: ImageFormatGroup.jpeg,
         );
-        await _cameraController!.initialize();
-        if (mounted) {
-          setState(() => _isCameraInitialized = true);
+        try {
+          await ctrl.initialize();
+          initializedCtrl = ctrl;
+          break;
+        } catch (_) {
+          await ctrl.dispose();
         }
+      }
+
+      if (initializedCtrl == null) return;
+      _cameraController = initializedCtrl;
+
+      try {
+        await _cameraController!.setFocusMode(FocusMode.auto);
+      } catch (_) {}
+      try {
+        await _cameraController!.setExposureMode(ExposureMode.auto);
+        final minExp = await _cameraController!.getMinExposureOffset();
+        final maxExp = await _cameraController!.getMaxExposureOffset();
+        _minExposure = minExp.clamp(-2.0, 0.0);
+        _maxExposure = maxExp.clamp(0.0, 2.0);
+        _currentExposure = 0.0;
+      } catch (_) {}
+
+      if (mounted) {
+        setState(() => _isCameraInitialized = true);
       }
     } catch (_) {
       if (mounted) {
         setState(() => _isCameraInitialized = false);
       }
     }
+  }
+
+  Future<void> _onPreviewTap(
+    TapDownDetails details,
+    BoxConstraints constraints,
+  ) async {
+    if (_cameraController == null || !_cameraController!.value.isInitialized) {
+      return;
+    }
+    final localPos = details.localPosition;
+    final dx = (localPos.dx / constraints.maxWidth).clamp(0.0, 1.0);
+    final dy = (localPos.dy / constraints.maxHeight).clamp(0.0, 1.0);
+    setState(() => _focusTapPoint = localPos);
+    try {
+      await _cameraController!.setFocusPoint(Offset(dx, dy));
+      await _cameraController!.setExposurePoint(Offset(dx, dy));
+    } catch (_) {}
+    Future.delayed(const Duration(milliseconds: 1100), () {
+      if (mounted) {
+        setState(() => _focusTapPoint = null);
+      }
+    });
+  }
+
+  Future<void> _setExposureOffset(double value) async {
+    if (_cameraController == null || !_cameraController!.value.isInitialized) {
+      return;
+    }
+    setState(() => _currentExposure = value);
+    try {
+      await _cameraController!.setExposureOffset(value);
+    } catch (_) {}
   }
 
   Future<void> _toggleFlash() async {
@@ -94,31 +163,15 @@ class _CameraScanScreenState extends State<CameraScanScreen> {
     } catch (_) {}
   }
 
-  /// 1. Aşama: Fotoğrafı çeker, ekranı anında dondurur (el titremesini önler)
-  /// ve sunucudan görsel kanıtlı analiz önizlemesini alır.
-  Future<void> _captureAndPreview() async {
-    if (_cameraController == null || !_cameraController!.value.isInitialized) {
-      return;
-    }
+  Future<void> _analyzeRawPhotoBytes(Uint8List rawBytes) async {
+    // Fotoğraf alındığı anda ekranda dondur (kullanıcı elini çekebilir)
+    setState(() {
+      _capturedPhotoBytes = rawBytes;
+      _isAnalyzing = true;
+      _previewResult = null;
+    });
 
     try {
-      final XFile captured = await _cameraController!.takePicture();
-      final Uint8List rawBytes = await captured.readAsBytes();
-
-      if (_isFlashOn) {
-        try {
-          await _cameraController!.setFlashMode(FlashMode.off);
-          _isFlashOn = false;
-        } catch (_) {}
-      }
-
-      // Fotoğraf çekildiği anda ekranda dondur (kullanıcı elini çekebilir)
-      setState(() {
-        _capturedPhotoBytes = rawBytes;
-        _isAnalyzing = true;
-        _previewResult = null;
-      });
-
       String profileToSend = _selectedProfile;
       if (_selectedProfile == 'CUSTOM') {
         final custom = _brandEditController.text.trim();
@@ -158,6 +211,59 @@ class _CameraScanScreenState extends State<CameraScanScreen> {
     } finally {
       if (mounted) {
         setState(() => _isAnalyzing = false);
+      }
+    }
+  }
+
+  /// 1. Aşama: Fotoğrafı çeker, ekranı anında dondurur (el titremesini önler)
+  /// ve sunucudan görsel kanıtlı analiz önizlemesini alır.
+  Future<void> _captureAndPreview() async {
+    if (_cameraController == null || !_cameraController!.value.isInitialized) {
+      return;
+    }
+
+    try {
+      final XFile captured = await _cameraController!.takePicture();
+      final Uint8List rawBytes = await captured.readAsBytes();
+
+      if (_isFlashOn) {
+        try {
+          await _cameraController!.setFlashMode(FlashMode.off);
+          _isFlashOn = false;
+        } catch (_) {}
+      }
+
+      await _analyzeRawPhotoBytes(rawBytes);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(e.toString().replaceFirst('Exception: ', '')),
+            backgroundColor: Colors.redAccent,
+          ),
+        );
+      }
+    }
+  }
+
+  /// Alternatif: Galeriden yüksek çözünürlüklü (ör. telefonla çekilmiş) anahtar fotoğrafı seçer.
+  Future<void> _pickFromGalleryAndPreview() async {
+    try {
+      final XFile? picked = await _imagePicker.pickImage(
+        source: ImageSource.gallery,
+        imageQuality: 100,
+      );
+      if (picked == null) return;
+      final Uint8List rawBytes = await picked.readAsBytes();
+      await _analyzeRawPhotoBytes(rawBytes);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Galeri fotoğrafı açılamadı: $e'),
+            backgroundColor: Colors.redAccent,
+          ),
+        );
       }
     }
   }
@@ -411,7 +517,36 @@ class _CameraScanScreenState extends State<CameraScanScreen> {
                   width: double.infinity,
                 )
               else if (_isCameraInitialized && _cameraController != null)
-                CameraPreview(_cameraController!)
+                LayoutBuilder(
+                  builder: (ctx, constraints) => GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTapDown: (d) => _onPreviewTap(d, constraints),
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        Center(child: CameraPreview(_cameraController!)),
+                        if (_focusTapPoint != null)
+                          Positioned(
+                            left: _focusTapPoint!.dx - 28,
+                            top: _focusTapPoint!.dy - 28,
+                            child: IgnorePointer(
+                              child: Container(
+                                width: 56,
+                                height: 56,
+                                decoration: BoxDecoration(
+                                  border: Border.all(
+                                    color: const Color(0xFF38BDF8),
+                                    width: 2.0,
+                                  ),
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                )
               else
                 Container(
                   color: Colors.black87,
@@ -518,25 +653,96 @@ class _CameraScanScreenState extends State<CameraScanScreen> {
             ],
           ),
         ),
+        if (_isCameraInitialized &&
+            !_isAnalyzing &&
+            _minExposure < _maxExposure)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+            child: Row(
+              children: [
+                const Icon(
+                  Icons.wb_sunny_outlined,
+                  size: 18,
+                  color: Color(0xFF94A3B8),
+                ),
+                const SizedBox(width: 8),
+                const Text(
+                  'Işık',
+                  style: TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
+                ),
+                Expanded(
+                  child: Slider(
+                    value: _currentExposure.clamp(_minExposure, _maxExposure),
+                    min: _minExposure,
+                    max: _maxExposure,
+                    activeColor: const Color(0xFF38BDF8),
+                    inactiveColor: Colors.white24,
+                    onChanged: _setExposureOffset,
+                  ),
+                ),
+                Text(
+                  '${_currentExposure >= 0 ? "+" : ""}${_currentExposure.toStringAsFixed(1)}',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    color: Colors.white70,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+          ),
         Padding(
-          padding: const EdgeInsets.all(16.0),
-          child: SizedBox(
-            width: double.infinity,
-            height: 54,
-            child: FilledButton.icon(
-              onPressed: _isAnalyzing ? null : _captureAndPreview,
-              style: FilledButton.styleFrom(
-                backgroundColor: const Color(0xFF0EA5E9),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(16),
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
+          child: Row(
+            children: [
+              SizedBox(
+                height: 54,
+                child: OutlinedButton.icon(
+                  onPressed: _isAnalyzing ? null : _pickFromGalleryAndPreview,
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: Colors.white,
+                    side: BorderSide(
+                      color: const Color(0xFF38BDF8).withOpacity(0.55),
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                  ),
+                  icon: const Icon(
+                    Icons.photo_library_outlined,
+                    color: Color(0xFF38BDF8),
+                  ),
+                  label: const Text(
+                    'Galeri',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                  ),
                 ),
               ),
-              icon: const Icon(Icons.camera_alt_rounded),
-              label: const Text(
-                'Fotoğraf Çek ve Analiz Et',
-                style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+              const SizedBox(width: 10),
+              Expanded(
+                child: SizedBox(
+                  height: 54,
+                  child: FilledButton.icon(
+                    onPressed: _isAnalyzing ? null : _captureAndPreview,
+                    style: FilledButton.styleFrom(
+                      backgroundColor: const Color(0xFF0EA5E9),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                    ),
+                    icon: const Icon(Icons.camera_alt_rounded),
+                    label: const Text(
+                      'Fotoğraf Çek ve Analiz Et',
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                ),
               ),
-            ),
+            ],
           ),
         ),
       ],
