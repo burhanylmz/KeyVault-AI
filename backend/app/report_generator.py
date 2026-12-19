@@ -68,22 +68,112 @@ def generate_2d_key_vector_base64(
         and "x_mm" in profile_outline_mm
         and len(profile_outline_mm["x_mm"]) >= 10
     ):
-        # Taranan gerçek anahtarın birebir milimetrik silüeti
-        x_curve = np.array(profile_outline_mm["x_mm"], dtype=float)
-        y_up = np.array(profile_outline_mm["y_upper_mm"], dtype=float)
-        y_lo = np.array(profile_outline_mm["y_lower_mm"], dtype=float)
+        # Hibrit CAD 2D Teknik Çizim:
+        # - Namlu diş profili (X >= 0): Gerçek fotoğraftan çıkarılan birebir milimetrik optik profil
+        # - Düz sırt (Y = 0), yuvarlak baş (bow), omuz yakası (collar) ve uç pahı:
+        #   Masa gölgesi ve kırpma bozulmalarından arındırılmış temiz endüstriyel CAD silüeti.
+        x_raw = np.array(profile_outline_mm["x_mm"], dtype=float)
+        y_up_raw = np.array(profile_outline_mm["y_upper_mm"], dtype=float)
 
-        poly_x = np.concatenate([x_curve, x_curve[::-1]])
-        poly_y = np.concatenate([y_up, y_lo[::-1]])
-        ax.fill(poly_x, poly_y, color="#334155", alpha=0.90, edgecolor="#0F172A", linewidth=2.0)
+        # Namlu diş bölgesini (X=0 .. uç pahı başlangıcı) gerçek ölçümlerden al
+        tip_bevel_start = max(
+            x_cuts[-1] + 1.0,
+            eff_blade_len - max(1.6, min(2.6, eff_blade_len * 0.11)),
+        )
+        blade_mask = (x_raw >= 0.0) & (x_raw <= tip_bevel_start)
 
-        bow_min_x = float(np.min(x_curve))
-        hole_cx = bow_min_x * 0.62
-        hole_cy = float(np.median(y_up[x_curve < 0] + y_lo[x_curve < 0]) / 2.0) if np.any(x_curve < 0) else eff_blade_w * 0.5
-        hole_r = min(2.4, abs(bow_min_x) * 0.18)
-        hole = mpatches.Circle((hole_cx, hole_cy), hole_r, facecolor="#FFFFFF", edgecolor="#0F172A", linewidth=1.5)
+        if int(np.sum(blade_mask)) >= 5:
+            b_xs = x_raw[blade_mask].copy()
+            b_ys = y_up_raw[blade_mask].copy()
+            # Yalnızca tek piksellik gürültü/sıçramaları temizle, diş derinliklerini koru
+            if len(b_ys) >= 3:
+                b_ys_med = b_ys.copy()
+                for idx_m in range(1, len(b_ys) - 1):
+                    b_ys_med[idx_m] = float(np.median(b_ys[idx_m - 1 : idx_m + 2]))
+                b_ys = b_ys_med
+            b_ys = np.clip(b_ys, 0.55, eff_blade_w + 0.30)
+            # Başlangıç noktasını X=0 omuz inişine temiz bağla
+            if b_xs[0] > 0.15:
+                b_xs = np.concatenate([[0.0], b_xs])
+                b_ys = np.concatenate([[min(eff_blade_w, max(b_ys[0], eff_blade_w * 0.90))], b_ys])
+            else:
+                b_xs[0] = 0.0
+        else:
+            # Yedek: ölçülen diş konumları ve derinliklerinden sürekli profil
+            b_xs_list: List[float] = [0.0]
+            b_ys_list: List[float] = [eff_blade_w]
+            for x_c, d_mm in zip(x_cuts, raw_depths_mm):
+                b_xs_list.extend([max(0.2, x_c - 1.1), x_c - 0.35, x_c + 0.35, min(tip_bevel_start, x_c + 1.1)])
+                cut_y = max(0.8, eff_blade_w - float(d_mm))
+                b_ys_list.extend([eff_blade_w, cut_y, cut_y, eff_blade_w])
+            b_xs = np.array(b_xs_list, dtype=float)
+            b_ys = np.array(b_ys_list, dtype=float)
+
+        # Ölçülen baş (bow) geometrisini pürüzsüz ve simetrik CAD dairesine oturt
+        raw_bow_min_x = float(np.min(x_raw))
+        measured_bow_len = abs(raw_bow_min_x) if raw_bow_min_x < -8.0 else max(15.0, eff_bow_h * 1.05)
+        if total_length_mm and total_length_mm > eff_blade_len + 8.0:
+            measured_bow_len = float(total_length_mm) - eff_blade_len
+        eff_total_len = float(total_length_mm) if total_length_mm else round(eff_blade_len + measured_bow_len, 2)
+
+        bow_min_x = -measured_bow_len
+        bow_cy = eff_blade_w * 0.50
+        bow_ry = max(eff_bow_h * 0.50, eff_blade_w * 1.25)
+        # Yuvarlak baş (bow) elipsi [bow_min_x .. collar_x] aralığına tam oturur;
+        # böylece baş ile yaka (collar) arasında hiçbir geri kıvrılma oluşmaz.
+        collar_x = -min(2.8, measured_bow_len * 0.15)
+        bow_rx = max(4.5, (measured_bow_len - abs(collar_x)) * 0.50)
+        bow_cx = bow_min_x + bow_rx
+
+        # Yaka yüksekliği (omuz çıkıntısı)
+        collar_top_y = eff_blade_w + min(1.55, max(0.95, (bow_ry - eff_blade_w * 0.5) * 0.24))
+        collar_bot_y = -min(1.35, max(0.85, (bow_ry - eff_blade_w * 0.5) * 0.20))
+
+        # Baş çember yayını yaka üstünden başlayıp saat yönünün tersine yaka altına döndür
+        sin_top = float(np.clip((collar_top_y - bow_cy) / max(bow_ry, 1.0), -0.85, 0.85))
+        sin_bot = float(np.clip((collar_bot_y - bow_cy) / max(bow_ry, 1.0), -0.85, 0.85))
+        theta_top = float(np.arcsin(sin_top))
+        theta_bot = float(2.0 * np.pi + np.arcsin(sin_bot))
+        angles = np.linspace(theta_top, theta_bot, 72)
+        bow_arc_xs = bow_cx + bow_rx * np.cos(angles)
+        bow_arc_ys = bow_cy + bow_ry * np.sin(angles)
+
+        # Yaka üstü -> X=0 omuz -> gerçek diş profili -> temiz uç pahı -> düz Y=0 sırt -> yaka altı -> yuvarlak baş
+        shoulder_start_y = float(b_ys[0])
+        tip_y_start = float(b_ys[-1])
+        tip_mid_x = eff_blade_len - max(0.65, (eff_blade_len - float(b_xs[-1])) * 0.42)
+        tip_mid_y = max(1.1, min(tip_y_start * 0.72, eff_blade_w * 0.65))
+        tip_nose_y = max(0.45, min(tip_mid_y * 0.48, eff_blade_w * 0.28))
+
+        collar_top_xs = np.array([collar_x, -0.35, 0.0])
+        collar_top_ys = np.array([collar_top_y, collar_top_y, shoulder_start_y])
+
+        tip_and_spine_xs = np.array([
+            tip_mid_x,
+            eff_blade_len,
+            eff_blade_len - 0.85,
+            0.0,
+            -0.35,
+            collar_x,
+        ])
+        tip_and_spine_ys = np.array([
+            tip_mid_y,
+            tip_nose_y,
+            0.0,
+            0.0,
+            collar_bot_y,
+            collar_bot_y,
+        ])
+
+        poly_x = np.concatenate([collar_top_xs, b_xs, tip_and_spine_xs, bow_arc_xs[::-1]])
+        poly_y = np.concatenate([collar_top_ys, b_ys, tip_and_spine_ys, bow_arc_ys[::-1]])
+        ax.fill(poly_x, poly_y, color="#334155", alpha=0.92, edgecolor="#0F172A", linewidth=1.8)
+
+        # Temiz merkezlenmiş anahtarlık deliği
+        hole_r = min(2.45, max(1.75, bow_ry * 0.27))
+        hole_cx = bow_min_x + bow_rx * 0.72
+        hole = mpatches.Circle((hole_cx, bow_cy), hole_r, facecolor="#FFFFFF", edgecolor="#0F172A", linewidth=1.4)
         ax.add_patch(hole)
-        eff_total_len = float(total_length_mm) if total_length_mm else round(eff_blade_len - bow_min_x, 2)
     else:
         # Gerçekçi yuvarlak başlı ve omuz çıkıntılı anahtar silüeti
         bow_len = 18.0
@@ -154,33 +244,33 @@ def generate_2d_key_vector_base64(
         ax.plot([x_c, x_c], [y_val, eff_blade_w], color="#F59E0B", linestyle="--", linewidth=1.2)
         ax.plot(x_c, y_val, "o", color="#38BDF8", markersize=6)
 
-        stagger_y = eff_blade_w + 1.3 + ((idx - 1) % 2) * 2.1
+        stagger_y = eff_blade_w + 1.5 + ((idx - 1) % 2) * 2.5
         ax.annotate(
-            f"D{idx} (X:{x_c:.1f})\n-{d_mm:.2f} | K:{rem_h:.2f}mm",
+            f"D{idx} (X:{x_c:.1f})\n-{d_mm:.2f} | K:{rem_h:.2f}",
             xy=(x_c, y_val),
             xytext=(x_c, stagger_y),
             ha="center",
-            fontsize=6.8,
+            fontsize=6.3,
             color="#0F172A",
             weight="bold",
-            bbox=dict(boxstyle="round,pad=0.2", fc="#E0F2FE", ec="#0284C7", lw=0.8),
+            bbox=dict(boxstyle="round,pad=0.18", fc="#E0F2FE", ec="#0284C7", lw=0.8),
             arrowprops=dict(arrowstyle="->", color="#0284C7", lw=0.8),
         )
 
     # Alt kısımda Omuzdan Uca Namlu Boyu ve Toplam Boy ölçülendirme okları
     ax.annotate(
         "",
-        xy=(eff_blade_len, -2.5),
-        xytext=(0.0, -2.5),
+        xy=(eff_blade_len, -2.2),
+        xytext=(0.0, -2.2),
         arrowprops=dict(arrowstyle="<->", color="#0284C7", lw=1.4),
     )
     ax.text(
         eff_blade_len / 2.0,
-        -3.5,
-        f"Namlu Boyu (X=0 -> Uç): {eff_blade_len:.2f} mm   |   Toplam Anahtar Boyu: {eff_total_len:.2f} mm",
+        -3.2,
+        f"Namlu: {eff_blade_len:.2f} mm  |  Toplam: {eff_total_len:.2f} mm",
         ha="center",
         va="top",
-        fontsize=8.0,
+        fontsize=7.6,
         weight="bold",
         color="#0F172A",
     )
@@ -197,8 +287,10 @@ def generate_2d_key_vector_base64(
     )
     ax.set_xlabel("X Ekseni - Omuzdan (X=0) Yatay Mesafe (mm)", fontsize=8.5)
     ax.set_ylabel("Y Ekseni - Sırttan Yükseklik (mm)", fontsize=8.5)
-    ax.set_xlim(bow_min_x - 3.0, eff_blade_len + 4.0)
-    ax.set_ylim(-6.5, max(eff_bow_h * 0.75, eff_blade_w + 5.5))
+    ax.set_xlim(bow_min_x - 3.0, eff_blade_len + 4.5)
+    y_bot_lim = min(-6.5, (eff_blade_w * 0.5 - max(eff_bow_h * 0.5, eff_blade_w * 1.25)) - 1.8)
+    y_top_lim = max(eff_bow_h * 0.85, eff_blade_w + 6.8, eff_blade_w * 0.5 + eff_bow_h * 0.5 + 3.4)
+    ax.set_ylim(y_bot_lim, y_top_lim)
     ax.grid(True, linestyle=":", alpha=0.45)
     ax.legend(loc="upper left", fontsize=7.5)
     fig.tight_layout()

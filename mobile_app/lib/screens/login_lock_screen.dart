@@ -373,17 +373,28 @@ class _LoginLockScreenState extends State<LoginLockScreen> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Container(
-                    padding: const EdgeInsets.all(16),
+                    width: 82,
+                    height: 82,
                     decoration: BoxDecoration(
-                      color: const Color(0xFF38BDF8).withOpacity(0.14),
-                      shape: BoxShape.circle,
+                      borderRadius: BorderRadius.circular(22),
+                      border: Border.all(
+                        color: const Color(0xFF38BDF8).withOpacity(0.35),
+                        width: 1.5,
+                      ),
+                      boxShadow: [
+                        BoxShadow(
+                          color: const Color(0xFF38BDF8).withOpacity(0.22),
+                          blurRadius: 18,
+                          offset: const Offset(0, 6),
+                        ),
+                      ],
                     ),
-                    child: Icon(
-                      _isRememberedUserMode
-                          ? Icons.verified_user_rounded
-                          : Icons.vpn_key_rounded,
-                      size: 44,
-                      color: const Color(0xFF38BDF8),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(20),
+                      child: Image.asset(
+                        'assets/images/app_logo.png',
+                        fit: BoxFit.cover,
+                      ),
                     ),
                   ),
                   const SizedBox(height: 16),

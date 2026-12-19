@@ -1,11 +1,12 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import '../services/api_service.dart';
 import '../services/auth_storage.dart';
+import '../services/file_download_service.dart';
 
 /// Anahtar Detay, 2D Görünüm ve CNC / PDF Kesim Kartı İndirme Ekranı
 class KeyDetailExportScreen extends StatefulWidget {
@@ -28,18 +29,78 @@ class _KeyDetailExportScreenState extends State<KeyDetailExportScreen> {
   bool _isExporting = false;
   bool _isDeleting = false;
 
-  Future<void> _exportAndShareGCode() async {
+  String _safeFileSlug(String raw) {
+    final cleaned = raw
+        .replaceAll(RegExp(r'[^A-Za-z0-9_-]+'), '_')
+        .replaceAll(RegExp(r'_+'), '_')
+        .replaceAll(RegExp(r'^_|_$'), '');
+    return cleaned.isEmpty ? 'keyvault_${widget.item.id}' : '${cleaned}_${widget.item.id}';
+  }
+
+  Future<void> _shareBytes({
+    required Uint8List bytes,
+    required String fileName,
+    required String subject,
+  }) async {
+    if (kIsWeb) {
+      await FileDownloadService.saveToDeviceDownloads(
+        bytes: bytes,
+        fileName: fileName,
+        mimeType: fileName.endsWith('.pdf') ? 'application/pdf' : 'text/plain',
+      );
+      return;
+    }
+    final tempDir = await getTemporaryDirectory();
+    final file = File('${tempDir.path}/$fileName');
+    await file.writeAsBytes(bytes, flush: true);
+    await Share.shareXFiles([XFile(file.path)], subject: subject);
+  }
+
+  Future<void> _downloadGCode({bool shareInstead = false}) async {
     setState(() => _isExporting = true);
     try {
       final gcodeText = await widget.apiService.downloadGCode(widget.item.id);
-      final tempDir = await getTemporaryDirectory();
-      final file = File('${tempDir.path}/keyvault_${widget.item.id}.gcode');
-      await file.writeAsString(gcodeText);
+      final bytes = Uint8List.fromList(utf8.encode(gcodeText));
+      final fileName = '${_safeFileSlug(widget.item.keyName)}.gcode';
 
-      await Share.shareXFiles(
-        [XFile(file.path)],
-        subject: 'CNC Kesim Dosyası (${widget.item.keyName})',
+      if (shareInstead) {
+        await _shareBytes(
+          bytes: bytes,
+          fileName: fileName,
+          subject: 'CNC Kesim Dosyası (${widget.item.keyName})',
+        );
+        return;
+      }
+
+      final savedPath = await FileDownloadService.saveToDeviceDownloads(
+        bytes: bytes,
+        fileName: fileName,
+        mimeType: 'text/plain',
       );
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).hideCurrentSnackBar();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Cihaza indirildi: $savedPath'),
+            backgroundColor: const Color(0xFF10B981),
+            duration: const Duration(seconds: 5),
+            action: kIsWeb
+                ? null
+                : SnackBarAction(
+                    label: 'Paylaş',
+                    textColor: Colors.white,
+                    onPressed: () {
+                      _shareBytes(
+                        bytes: bytes,
+                        fileName: fileName,
+                        subject: 'CNC Kesim Dosyası (${widget.item.keyName})',
+                      );
+                    },
+                  ),
+          ),
+        );
+      }
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -56,20 +117,51 @@ class _KeyDetailExportScreenState extends State<KeyDetailExportScreen> {
     }
   }
 
-  Future<void> _exportAndSharePdfCard() async {
+  Future<void> _downloadPdfCard({bool shareInstead = false}) async {
     setState(() => _isExporting = true);
     try {
       final Uint8List pdfBytes =
           await widget.apiService.downloadCuttingCardPdf(widget.item.id);
-      final tempDir = await getTemporaryDirectory();
-      final file =
-          File('${tempDir.path}/keyvault_${widget.item.id}_kesim_karti.pdf');
-      await file.writeAsBytes(pdfBytes);
+      final fileName = '${_safeFileSlug(widget.item.keyName)}_kesim_karti.pdf';
 
-      await Share.shareXFiles(
-        [XFile(file.path)],
-        subject: 'Anahtar Kesim Kartı (${widget.item.keyName})',
+      if (shareInstead) {
+        await _shareBytes(
+          bytes: pdfBytes,
+          fileName: fileName,
+          subject: 'Anahtar Kesim Kartı (${widget.item.keyName})',
+        );
+        return;
+      }
+
+      final savedPath = await FileDownloadService.saveToDeviceDownloads(
+        bytes: pdfBytes,
+        fileName: fileName,
+        mimeType: 'application/pdf',
       );
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).hideCurrentSnackBar();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Cihaza indirildi: $savedPath'),
+            backgroundColor: const Color(0xFF10B981),
+            duration: const Duration(seconds: 5),
+            action: kIsWeb
+                ? null
+                : SnackBarAction(
+                    label: 'Paylaş',
+                    textColor: Colors.white,
+                    onPressed: () {
+                      _shareBytes(
+                        bytes: pdfBytes,
+                        fileName: fileName,
+                        subject: 'Anahtar Kesim Kartı (${widget.item.keyName})',
+                      );
+                    },
+                  ),
+          ),
+        );
+      }
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -259,7 +351,7 @@ class _KeyDetailExportScreenState extends State<KeyDetailExportScreen> {
             ),
             const SizedBox(height: 18),
 
-            // 2D Teknik Vektör Çizimi
+            // 2D Teknik Vektör Çizimi (Yakınlaştırılabilir)
             if (vectorImageBytes != null) ...[
               Container(
                 width: double.infinity,
@@ -270,63 +362,124 @@ class _KeyDetailExportScreenState extends State<KeyDetailExportScreen> {
                 ),
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(14),
-                  child: Image.memory(
-                    vectorImageBytes,
-                    width: double.infinity,
-                    fit: BoxFit.contain,
+                  child: InteractiveViewer(
+                    minScale: 1.0,
+                    maxScale: 4.0,
+                    child: Image.memory(
+                      vectorImageBytes,
+                      width: double.infinity,
+                      fit: BoxFit.contain,
+                    ),
                   ),
                 ),
               ),
               const SizedBox(height: 18),
             ],
 
-            // İndirme Butonları (CNC ve PDF)
-            SizedBox(
-              width: double.infinity,
-              height: 54,
-              child: FilledButton.icon(
-                onPressed: _isExporting ? null : _exportAndShareGCode,
-                style: FilledButton.styleFrom(
-                  backgroundColor: const Color(0xFF0EA5E9),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(16),
+            // İndirme Butonları (Doğrudan Cihaza Kayıt + İsteğe Bağlı Paylaşım)
+            Row(
+              children: [
+                Expanded(
+                  child: SizedBox(
+                    height: 54,
+                    child: FilledButton.icon(
+                      onPressed: _isExporting ? null : () => _downloadGCode(),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: const Color(0xFF0EA5E9),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(16),
+                        ),
+                      ),
+                      icon: _isExporting
+                          ? const SizedBox(
+                              width: 20,
+                              height: 20,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Icon(Icons.download_rounded),
+                      label: const Text(
+                        'CNC Dosyasını İndir (.gcode)',
+                        style: TextStyle(
+                            fontSize: 15, fontWeight: FontWeight.bold),
+                      ),
+                    ),
                   ),
                 ),
-                icon: _isExporting
-                    ? const SizedBox(
-                        width: 20,
-                        height: 20,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: Colors.white,
-                        ),
-                      )
-                    : const Icon(Icons.precision_manufacturing_rounded),
-                label: const Text(
-                  'CNC Dosyasını İndir (.gcode)',
-                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+                const SizedBox(width: 10),
+                SizedBox(
+                  height: 54,
+                  width: 54,
+                  child: OutlinedButton(
+                    onPressed: _isExporting
+                        ? null
+                        : () => _downloadGCode(shareInstead: true),
+                    style: OutlinedButton.styleFrom(
+                      padding: EdgeInsets.zero,
+                      foregroundColor: const Color(0xFF38BDF8),
+                      side: BorderSide(
+                          color: const Color(0xFF38BDF8).withOpacity(0.45)),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                    ),
+                    child: const Tooltip(
+                      message: 'CNC Dosyasını Paylaş',
+                      child: Icon(Icons.share_rounded, size: 22),
+                    ),
+                  ),
                 ),
-              ),
+              ],
             ),
             const SizedBox(height: 12),
-            SizedBox(
-              width: double.infinity,
-              height: 52,
-              child: OutlinedButton.icon(
-                onPressed: _isExporting ? null : _exportAndSharePdfCard,
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: Colors.white,
-                  side: BorderSide(color: Colors.white.withOpacity(0.2)),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(16),
+            Row(
+              children: [
+                Expanded(
+                  child: SizedBox(
+                    height: 52,
+                    child: OutlinedButton.icon(
+                      onPressed: _isExporting ? null : () => _downloadPdfCard(),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.white,
+                        side: BorderSide(color: Colors.white.withOpacity(0.22)),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(16),
+                        ),
+                      ),
+                      icon: const Icon(Icons.picture_as_pdf_rounded),
+                      label: const Text(
+                        'Kesim Kartını İndir (PDF)',
+                        style: TextStyle(
+                            fontSize: 15, fontWeight: FontWeight.w600),
+                      ),
+                    ),
                   ),
                 ),
-                icon: const Icon(Icons.picture_as_pdf_rounded),
-                label: const Text(
-                  'Kesim Kartını İndir (PDF)',
-                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+                const SizedBox(width: 10),
+                SizedBox(
+                  height: 52,
+                  width: 54,
+                  child: OutlinedButton(
+                    onPressed: _isExporting
+                        ? null
+                        : () => _downloadPdfCard(shareInstead: true),
+                    style: OutlinedButton.styleFrom(
+                      padding: EdgeInsets.zero,
+                      foregroundColor: Colors.white70,
+                      side: BorderSide(color: Colors.white.withOpacity(0.22)),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                    ),
+                    child: const Tooltip(
+                      message: 'Kesim Kartını Paylaş',
+                      child: Icon(Icons.share_rounded, size: 20),
+                    ),
+                  ),
                 ),
-              ),
+              ],
             ),
             const SizedBox(height: 20),
 

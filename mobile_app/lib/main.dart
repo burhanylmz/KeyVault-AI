@@ -1,5 +1,5 @@
 import 'package:flutter/material.dart';
-import 'screens/login_lock_screen.dart';
+import 'screens/splash_screen.dart';
 import 'services/api_service.dart';
 import 'services/auth_storage.dart';
 
@@ -33,7 +33,7 @@ class KeyVaultApp extends StatelessWidget {
         scaffoldBackgroundColor: const Color(0xFF0F172A),
         useMaterial3: true,
       ),
-      home: LoginLockScreen(
+      home: SplashScreen(
         apiService: apiService,
         authStorage: authStorage,
       ),
