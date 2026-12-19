@@ -548,10 +548,10 @@ class _CameraScanScreenState extends State<CameraScanScreen> {
           ),
           const SizedBox(height: 10),
 
-          // Görsel Kanıt Kutusu
+          // Görsel Kanıt Kutusu (Pinch-to-Zoom destekli)
           Container(
             width: double.infinity,
-            constraints: const BoxConstraints(maxHeight: 280),
+            constraints: const BoxConstraints(maxHeight: 320),
             decoration: BoxDecoration(
               color: _showVectorTab ? Colors.white : const Color(0xFF0F172A),
               borderRadius: BorderRadius.circular(18),
@@ -559,13 +559,18 @@ class _CameraScanScreenState extends State<CameraScanScreen> {
             ),
             child: ClipRRect(
               borderRadius: BorderRadius.circular(18),
-              child: _showVectorTab && vectorBytes != null
-                  ? Image.memory(vectorBytes, fit: BoxFit.contain)
-                  : (proofPhotoBytes != null
-                      ? Image.memory(proofPhotoBytes, fit: BoxFit.contain)
-                      : (_capturedPhotoBytes != null
-                          ? Image.memory(_capturedPhotoBytes!, fit: BoxFit.contain)
-                          : const SizedBox(height: 180))),
+              child: InteractiveViewer(
+                minScale: 1.0,
+                maxScale: 4.0,
+                child: _showVectorTab && vectorBytes != null
+                    ? Image.memory(vectorBytes, fit: BoxFit.contain)
+                    : (proofPhotoBytes != null
+                        ? Image.memory(proofPhotoBytes, fit: BoxFit.contain)
+                        : (_capturedPhotoBytes != null
+                            ? Image.memory(_capturedPhotoBytes!,
+                                fit: BoxFit.contain)
+                            : const SizedBox(height: 180))),
+              ),
             ),
           ),
           const SizedBox(height: 16),

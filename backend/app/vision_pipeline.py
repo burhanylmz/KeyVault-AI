@@ -1,8 +1,12 @@
 """
-FAZ 1: Görüntü İşleme, Kalibrasyon, Marka Tanıma ve Sayısal Ölçüm (vision_pipeline.py)
+FAZ 1: Görüntü İşleme, Metrik Homografi Kalibrasyonu, Marka Tanıma ve Sayısal Ölçüm (vision_pipeline.py)
 - In-Memory (RAM) görüntü okuma (np.frombuffer + cv2.imdecode) ve finally bloğunda güvenli imha (img[:] = 0 + gc.collect).
-- ISO/IEC 7810 Referans Kart (85.60 mm x 53.98 mm) serbest konum/açı tespiti (YOLOv8 / OpenCV minAreaRect fallback) ve 3x3 Homografi.
-- Çift yönlü (dişler yukarı veya aşağı bakabilir) OpenCV + SciPy (find_peaks + basamak/plato analizi) ile diş çukuru ölçümü.
+- Aydınlatmadan bağımsız CIE Lab düzlem çıkarımlı önplan skoru ile koyu/açık zemin ve parlak metal (pirinç/nikel) desteği.
+- ISO/IEC 7810 Referans Kart (85.60 mm x 53.98 mm) gölge-dirençli alt-piksel 4-kenar yönlü gradyan köşe bulma
+  ve tam metrik düzleme (1 px = 1/ppm mm izotropik) 3x3 Homografi projeksiyonu.
+- Metrik düzlemde kart maskelenmiş anahtar tespiti, eksene döndürme (de-rotation), düz sırt (spine) hizalaması
+  ve yönlü türev (dy_dist) ile gölge temizlenmiş alt-piksel kenar ölçümü.
+- Plato merkezli SciPy tepe (find_peaks) + ortalama-normalize 5/6 pim ızgara (lattice) uydurma.
 - Anahtar başından (bow) RapidOCR + bulanık eşleştirme ile otomatik marka tespiti (BAY-TEC, KALE, YALE, BKS, İTO vb.).
 - Standart profiller, kapalı kaynak profiller (RAW_MODE) ve bilyalı anahtarlar için DimpleKeyHardwareError.
 """
@@ -12,13 +16,18 @@ from __future__ import annotations
 import base64
 import difflib
 import gc
+import logging
+import math
 import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
+from scipy.ndimage import gaussian_filter1d, median_filter
 from scipy.signal import find_peaks
+
+logger = logging.getLogger("keyvault.vision")
 
 # ISO/IEC 7810 ID-1 Standart Kart Boyutları (mm)
 ISO_CARD_WIDTH_MM: float = 85.60
@@ -91,11 +100,202 @@ def order_points(pts: np.ndarray) -> np.ndarray:
     return rect
 
 
+def _lab_fg_score(
+    img_bgr: np.ndarray, valid_mask: Optional[np.ndarray] = None
+) -> np.ndarray:
+    """
+    Aydınlatma gradyanından bağımsız CIE Lab önplan skoru üretir.
+    valid_mask verildiğinde yalnızca maske içindeki piksellerle arka plan düzlemi uydurulur
+    (koyu kart veya eğri görüntü sınırları anahtar eşiğini bozamaz).
+    """
+    h, w = img_bgr.shape[:2]
+    lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    scale = max(1, min(h, w) // 80)
+    sw, sh = max(8, w // scale), max(8, h // scale)
+    small = cv2.resize(lab, (sw, sh), interpolation=cv2.INTER_AREA)
+
+    if valid_mask is not None:
+        small_mask = cv2.resize(valid_mask, (sw, sh), interpolation=cv2.INTER_NEAREST)
+        valid_px = small[small_mask > 0]
+        if len(valid_px) >= 16:
+            bg_l = float(np.median(valid_px[:, 0]))
+            bg_a = float(np.median(valid_px[:, 1]))
+            bg_b = float(np.median(valid_px[:, 2]))
+            dist0 = np.sqrt(
+                (small[:, :, 0] - bg_l) ** 2
+                + 1.5 * (small[:, :, 1] - bg_a) ** 2
+                + 1.5 * (small[:, :, 2] - bg_b) ** 2
+            )
+            dist0_valid = dist0[small_mask > 0]
+            thr0 = max(14.0, float(np.percentile(dist0_valid, 55)))
+            bg_mask = (small_mask > 0) & (dist0 <= thr0)
+        else:
+            bg_l = float(np.median(small[:, :, 0]))
+            bg_a = float(np.median(small[:, :, 1]))
+            bg_b = float(np.median(small[:, :, 2]))
+            dist0 = np.sqrt(
+                (small[:, :, 0] - bg_l) ** 2
+                + 1.5 * (small[:, :, 1] - bg_a) ** 2
+                + 1.5 * (small[:, :, 2] - bg_b) ** 2
+            )
+            bg_mask = dist0 <= max(14.0, float(np.percentile(dist0, 45)))
+    else:
+        bg_l = float(np.median(small[:, :, 0]))
+        bg_a = float(np.median(small[:, :, 1]))
+        bg_b = float(np.median(small[:, :, 2]))
+        # Dış çerçevedeki baskın küme (en yakın %65) ile köşe dağınıklığını/koyu nesneyi dışla
+        b_strip = np.concatenate(
+            [
+                small[:2, :, :].reshape(-1, 3),
+                small[-2:, :, :].reshape(-1, 3),
+                small[:, :2, :].reshape(-1, 3),
+                small[:, -2:, :].reshape(-1, 3),
+            ],
+            axis=0,
+        )
+        if len(b_strip) >= 16:
+            bl_med = np.median(b_strip, axis=0)
+            b_dists = np.linalg.norm(b_strip - bl_med, axis=1)
+            inlier_thr = float(np.percentile(b_dists, 65))
+            inliers = b_strip[b_dists <= inlier_thr]
+            if len(inliers) >= 12:
+                in_med = np.median(inliers, axis=0)
+                in_spread = float(np.percentile(np.linalg.norm(inliers - in_med, axis=1), 75))
+                if in_spread < 28.0:
+                    bg_l, bg_a, bg_b = float(in_med[0]), float(in_med[1]), float(in_med[2])
+
+        dist0 = np.sqrt(
+            (small[:, :, 0] - bg_l) ** 2
+            + 1.5 * (small[:, :, 1] - bg_a) ** 2
+            + 1.5 * (small[:, :, 2] - bg_b) ** 2
+        )
+        bg_mask = dist0 <= max(14.0, float(np.percentile(dist0, 45)))
+
+    ys, xs = np.where(bg_mask)
+    if len(xs) < 10:
+        dL = lab[:, :, 0] - bg_l
+        da = lab[:, :, 1] - bg_a
+        db = lab[:, :, 2] - bg_b
+        return np.sqrt(dL**2 + 2.2 * (da**2 + db**2))
+
+    A = np.column_stack([xs / float(small.shape[1]), ys / float(small.shape[0]), np.ones_like(xs)])
+    bg_plane = np.zeros_like(lab)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    xn = xx / float(w)
+    yn = yy / float(h)
+    for ch in range(3):
+        coef, _, _, _ = np.linalg.lstsq(A, small[ys, xs, ch], rcond=None)
+        bg_plane[:, :, ch] = coef[0] * xn + coef[1] * yn + coef[2]
+
+    dL = lab[:, :, 0] - bg_plane[:, :, 0]
+    da = lab[:, :, 1] - bg_plane[:, :, 1]
+    db = lab[:, :, 2] - bg_plane[:, :, 2]
+    return np.sqrt(dL**2 + 2.2 * (da**2 + db**2))
+
+
+def _fit_card_quad_gradient(card_cnt: np.ndarray, score: np.ndarray) -> np.ndarray:
+    """
+    Kartın 4 düz kenarını (yuvarlatılmış köşeler hariç orta %14..%86 bandı)
+    Lab skor haritasının içe dönük yönlü gradyanı ile alt-piksel hassasiyetinde oturtur.
+    Yumuşak düşen gölgeleri dışarıda bırakıp gerçek perspektif dörtgen köşelerini üretir.
+    """
+    h, w = score.shape[:2]
+    rect = cv2.minAreaRect(card_cnt)
+    box = order_points(cv2.boxPoints(rect).astype(np.float32))
+    pts = card_cnt.reshape(-1, 2).astype(np.float32)
+    center = box.mean(axis=0)
+
+    score_s = cv2.GaussianBlur(score, (3, 3), 0.8)
+    gx = cv2.Sobel(score_s, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(score_s, cv2.CV_32F, 0, 1, ksize=3)
+
+    lines: List[Tuple[float, float, float, float]] = []
+    for i in range(4):
+        p0, p1 = box[i], box[(i + 1) % 4]
+        v = p1 - p0
+        L = float(np.linalg.norm(v))
+        if L < 25.0:
+            return box
+        u = v / L
+        n = np.array([-u[1], u[0]], dtype=np.float32)
+        if float(np.dot(center - 0.5 * (p0 + p1), n)) < 0.0:
+            n = -n
+
+        rel = pts - p0
+        t_c = rel @ u
+        d_c = np.abs(rel @ n)
+        sel = (t_c >= 0.14 * L) & (t_c <= 0.86 * L) & (d_c <= max(6.0, L * 0.08))
+        if int(np.sum(sel)) >= 12:
+            vx0, vy0, x00, y00 = cv2.fitLine(
+                pts[sel], cv2.DIST_HUBER, 0, 0.01, 0.01
+            ).flatten()
+            u0 = np.array([vx0, vy0], dtype=np.float32)
+            if float(np.dot(u0, u)) < 0.0:
+                u0 = -u0
+            n0 = np.array([-u0[1], u0[0]], dtype=np.float32)
+            origin0 = np.array([x00, y00], dtype=np.float32)
+            if float(np.dot(center - origin0, n0)) < 0.0:
+                n0 = -n0
+            q0 = origin0 + float(np.dot(p0 - origin0, u0)) * u0
+            q1 = origin0 + float(np.dot(p1 - origin0, u0)) * u0
+        else:
+            q0, q1, n0 = p0, p1, n
+
+        search_r = max(8, int(round(L * 0.025)))
+        offsets = np.arange(-search_r, search_r + 1, dtype=np.float32)
+        refined_pts: List[np.ndarray] = []
+        for alpha in np.linspace(0.14, 0.86, 70):
+            base = q0 * (1.0 - float(alpha)) + q1 * float(alpha)
+            xs = base[0] + offsets * n0[0]
+            ys = base[1] + offsets * n0[1]
+            valid = (xs >= 1) & (xs < w - 2) & (ys >= 1) & (ys < h - 2)
+            if int(np.sum(valid)) < 5:
+                continue
+            xi = np.round(xs[valid]).astype(int)
+            yi = np.round(ys[valid]).astype(int)
+            g_in = gx[yi, xi] * n0[0] + gy[yi, xi] * n0[1]
+            pk = int(np.argmax(g_in))
+            if float(g_in[pk]) > 15.0:
+                sub = 0.0
+                if 0 < pk < len(g_in) - 1:
+                    a, b, d = float(g_in[pk - 1]), float(g_in[pk]), float(g_in[pk + 1])
+                    denom = a - 2.0 * b + d
+                    if abs(denom) > 1e-6:
+                        sub = float(np.clip(0.5 * (a - d) / denom, -0.5, 0.5))
+                refined_pts.append(base + (float(offsets[valid][pk]) + sub) * n0)
+
+        if len(refined_pts) < 12:
+            return box
+        vx, vy, x0, y0 = cv2.fitLine(
+            np.array(refined_pts, dtype=np.float32), cv2.DIST_HUBER, 0, 0.01, 0.01
+        ).flatten()
+        lines.append((float(vx), float(vy), float(x0), float(y0)))
+
+    def _intersect(
+        l1: Tuple[float, float, float, float],
+        l2: Tuple[float, float, float, float],
+    ) -> Optional[np.ndarray]:
+        vx1, vy1, x1, y1 = l1
+        vx2, vy2, x2, y2 = l2
+        det = vx1 * (-vy2) - vy1 * (-vx2)
+        if abs(det) < 1e-6:
+            return None
+        t1 = ((x2 - x1) * (-vy2) - (y2 - y1) * (-vx2)) / det
+        return np.array([x1 + t1 * vx1, y1 + t1 * vy1], dtype=np.float32)
+
+    raw_corners = [_intersect(lines[a], lines[b]) for a, b in [(3, 0), (0, 1), (1, 2), (2, 3)]]
+    if any(c is None for c in raw_corners):
+        return box
+
+    corners = np.array(raw_corners, dtype=np.float32)
+    max_side = max(float(np.linalg.norm(box[1] - box[0])), float(np.linalg.norm(box[3] - box[0])))
+    if float(np.max(np.linalg.norm(corners - box, axis=1))) > max_side * 0.15:
+        return box
+    return order_points(corners)
+
+
 def _binarize_foreground(gray: np.ndarray) -> np.ndarray:
-    """
-    Arka plan rengini (açık masa / koyu zemin) iç çerçeveden algılayarak
-    nesneleri beyaz (255) maskeye çevirir. Kenardaki yabancı cisimlerden etkilenmez.
-    """
+    """Eski/yardımcı çağrılar için yerel arka plan duyarlı Otsu eşiklemesi."""
     blurred = cv2.GaussianBlur(gray, (5, 5), 0)
     h, w = blurred.shape[:2]
     margin_y = max(2, min(20, h // 20))
@@ -114,29 +314,24 @@ def _binarize_foreground(gray: np.ndarray) -> np.ndarray:
     return thresh
 
 
-def detect_card_and_key(
-    img: np.ndarray, yolo_weights_path: Optional[str] = None
-) -> Tuple[np.ndarray, Tuple[int, int, int, int], str]:
-    """
-    Referans kartın 4 köşesini ve anahtar ROI(x, y, w, h) alanını tespit eder.
-    Kart ve anahtar kadraj içinde serbestçe (hafif eğik veya yuvarlatılmış köşeli)
-    bulunabilir; görüntü sınırına değen yabancı masaüstü cisimlerini otomatik filtreler.
-    """
-    detector_used = "OPENCV_FALLBACK"
+def _find_card_pts_yolo(
+    img: np.ndarray, yolo_weights_path: Optional[str]
+) -> Optional[Tuple[np.ndarray, Tuple[int, int, int, int]]]:
+    if not yolo_weights_path or not os.path.isfile(yolo_weights_path):
+        return None
+    try:
+        from ultralytics import YOLO  # type: ignore
 
-    if yolo_weights_path and os.path.isfile(yolo_weights_path):
-        try:
-            from ultralytics import YOLO  # type: ignore
-
-            model = YOLO(yolo_weights_path)
-            results = model(img, verbose=False)
-            if results and len(results[0].boxes) >= 2:
-                boxes = results[0].boxes.xyxy.cpu().numpy()
-                areas = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
-                sorted_idx = np.argsort(areas)[::-1]
-                c_box = boxes[sorted_idx[0]]
-                k_box = boxes[sorted_idx[1]]
-                card_pts = np.array(
+        model = YOLO(yolo_weights_path)
+        results = model(img, verbose=False)
+        if results and len(results[0].boxes) >= 2:
+            boxes = results[0].boxes.xyxy.cpu().numpy()
+            areas = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+            sorted_idx = np.argsort(areas)[::-1]
+            c_box = boxes[sorted_idx[0]]
+            k_box = boxes[sorted_idx[1]]
+            card_pts = order_points(
+                np.array(
                     [
                         [c_box[0], c_box[1]],
                         [c_box[2], c_box[1]],
@@ -145,82 +340,313 @@ def detect_card_and_key(
                     ],
                     dtype=np.float32,
                 )
-                key_bbox = (
-                    int(k_box[0]),
-                    int(k_box[1]),
-                    int(k_box[2] - k_box[0]),
-                    int(k_box[3] - k_box[1]),
-                )
-                return order_points(card_pts), key_bbox, "YOLOV8"
-        except Exception:
-            detector_used = "OPENCV_FALLBACK"
+            )
+            key_bbox = (
+                int(k_box[0]),
+                int(k_box[1]),
+                int(k_box[2] - k_box[0]),
+                int(k_box[3] - k_box[1]),
+            )
+            return card_pts, key_bbox
+    except Exception:
+        return None
+    return None
 
-    h_img, w_img = img.shape[:2]
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    mask = _binarize_foreground(gray)
 
-    # Kart üzerindeki parlama/yazıların konturu bölmemesi için hafif morfolojik kapama
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-    closed_mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=1)
-
-    contours, _ = cv2.findContours(closed_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    raw_valid = [c for c in contours if cv2.contourArea(c) > 400]
-
-    # Görüntünün en dış kenarına (3px) yapışık olan yabancı cisimleri (laptop kenarı, defter vb.) ayıkla
-    interior_contours = []
-    for c in raw_valid:
-        x, y, cw, ch = cv2.boundingRect(c)
-        touches_border = (
-            x <= 3 or y <= 3 or (x + cw) >= (w_img - 3) or (y + ch) >= (h_img - 3)
-        )
+def _find_card_contour_from_mask(
+    mask: np.ndarray,
+    h: int,
+    w: int,
+    min_area_frac: float,
+    aspect_lo: float,
+    aspect_hi: float,
+    min_rect_ratio: float,
+    prefer_iso_aspect: bool = True,
+) -> Optional[np.ndarray]:
+    mask_c = cv2.morphologyEx(
+        mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7)), iterations=2
+    )
+    cnts, _ = cv2.findContours(mask_c, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    card_cnt = None
+    best_score = -1.0
+    for c in cnts:
+        area = cv2.contourArea(c)
+        if area < h * w * min_area_frac:
+            continue
+        bx, by, bw, bh = cv2.boundingRect(c)
+        if bx <= 2 or by <= 2 or bx + bw >= w - 2 or by + bh >= h - 2:
+            continue
         rect = cv2.minAreaRect(c)
         rw, rh = rect[1]
-        aspect = max(rw, rh) / max(1.0, float(min(rw, rh)))
-        if not touches_border and aspect < 12.0:
-            interior_contours.append(c)
+        if min(rw, rh) < 18:
+            continue
+        aspect = max(rw, rh) / min(rw, rh)
+        rect_ratio = area / float(rw * rh)
+        if aspect_lo <= aspect <= aspect_hi and rect_ratio >= min_rect_ratio:
+            if prefer_iso_aspect:
+                sv = area * rect_ratio * max(0.1, 1.0 - abs(aspect - 1.585) / 1.585)
+            else:
+                sv = area * rect_ratio
+            if sv > best_score:
+                best_score = sv
+                card_cnt = c
+    return card_cnt
 
-    valid_contours = interior_contours if len(interior_contours) >= 2 else raw_valid
-    if len(valid_contours) < 2:
-        raise ValueError(
-            "Görüntüde referans kart ve anahtar birlikte tespit edilemedi. "
-            "Lütfen kartın ve anahtarın tamamının kadraj içinde olduğundan emin olun."
-        )
 
-    valid_contours.sort(key=cv2.contourArea, reverse=True)
+def _detect_card_and_warp_metric(
+    img: np.ndarray, yolo_weights_path: Optional[str] = None
+) -> Tuple[np.ndarray, np.ndarray, float, np.ndarray, np.ndarray, float, str, np.ndarray]:
+    """
+    Referans kartı tespit edip 4 köşesini yönlü gradyanla alt-piksel hassasiyetinde oturtur,
+    ardından kart çevresindeki çalışma penceresini izotropik metrik düzleme (1 px = 1/ppm mm) projekte eder.
+    Dönüş: (metric_img, H, ppm, card_pts_orig, metric_card_pts, card_px_width, detector_used, inframe_mask)
+    """
+    h, w = img.shape[:2]
+    detector_used = "OPENCV_METRIC_LAB"
+    card_pts: Optional[np.ndarray] = None
+    score = _lab_fg_score(img)
 
-    card_contour = None
-    key_contour = None
-
-    for c in valid_contours:
-        rect = cv2.minAreaRect(c)
-        rw, rh = rect[1]
-        aspect = max(rw, rh) / max(1.0, float(min(rw, rh)))
-        if card_contour is None and 1.20 <= aspect <= 2.05:
-            card_contour = c
-        elif key_contour is None:
-            key_contour = c
-
-    if card_contour is None:
-        card_contour = valid_contours[0]
-        key_contour = valid_contours[1]
-    elif key_contour is None:
-        for c in valid_contours:
-            if c is not card_contour:
-                key_contour = c
-                break
-
-    peri = cv2.arcLength(card_contour, True)
-    approx = cv2.approxPolyDP(card_contour, 0.02 * peri, True)
-    if len(approx) == 4:
-        card_pts = approx.reshape(4, 2).astype(np.float32)
+    yolo_hit = _find_card_pts_yolo(img, yolo_weights_path)
+    if yolo_hit is not None:
+        card_pts, _ = yolo_hit
+        detector_used = "YOLOV8"
     else:
-        # Yuvarlatılmış köşeli gerçek kredi/referans kartları için minAreaRect
-        rect = cv2.minAreaRect(card_contour)
-        card_pts = cv2.boxPoints(rect).astype(np.float32)
+        thr_card = max(18.0, min(50.0, float(np.percentile(score, 50)) * 4.0 + 12.0))
+        mask1 = (score > thr_card).astype(np.uint8) * 255
+        card_cnt = _find_card_contour_from_mask(mask1, h, w, 0.015, 1.30, 1.95, 0.78, True)
 
-    ordered_card_pts = order_points(card_pts)
-    kx, ky, kw, kh = cv2.boundingRect(key_contour)
-    return ordered_card_pts, (kx, ky, kw, kh), detector_used
+        if card_cnt is None:
+            card_cnt = _find_card_contour_from_mask(mask1, h, w, 0.008, 1.20, 2.05, 0.72, False)
+
+        if card_cnt is None:
+            # İkinci eşik denemesi: güçlü perspektif veya dağınık kenar için Otsu
+            s_max = max(30.0, float(np.percentile(score, 99.5)))
+            s_u8 = np.clip(score * (255.0 / s_max), 0, 255).astype(np.uint8)
+            _, mask_otsu = cv2.threshold(s_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            card_cnt = _find_card_contour_from_mask(mask_otsu, h, w, 0.008, 1.15, 2.25, 0.68, False)
+
+        if card_cnt is None:
+            logger.warning("Card detection failed: shape=%s, score_p50=%.1f, score_p95=%.1f", img.shape, float(np.percentile(score, 50)), float(np.percentile(score, 95)))
+            raise ValueError(
+                "Görüntüde referans kart tespit edilemedi. "
+                "Lütfen kartın tamamının kadraj içinde ve düz zeminde olduğundan emin olun."
+            )
+        card_pts = _fit_card_quad_gradient(card_cnt, score)
+
+    w_px = float(np.linalg.norm(card_pts[1] - card_pts[0]) + np.linalg.norm(card_pts[2] - card_pts[3])) / 2.0
+    h_px = float(np.linalg.norm(card_pts[3] - card_pts[0]) + np.linalg.norm(card_pts[2] - card_pts[1])) / 2.0
+
+    # Kenar 0->1 her zaman kartın uzun kenarı (85.60 mm) olsun
+    if w_px < h_px:
+        card_pts = np.array([card_pts[1], card_pts[2], card_pts[3], card_pts[0]], dtype=np.float32)
+        w_px, h_px = h_px, w_px
+
+    if w_px <= 1.0:
+        raise ValueError("Geçersiz referans kart piksel genişliği.")
+
+    ppm = float(np.clip(w_px / ISO_CARD_WIDTH_MM, 8.0, 14.0))
+    pad_x_mm = 135.0
+    pad_y_mm = 145.0
+    img_corners = np.array([[[0, 0], [w, 0], [w, h], [0, h]]], dtype=np.float32)
+
+    def _compute_warp_window(cur_ppm: float) -> Tuple[np.ndarray, int, int, int, int]:
+        dst_card = np.array(
+            [
+                [0.0, 0.0],
+                [ISO_CARD_WIDTH_MM * cur_ppm, 0.0],
+                [ISO_CARD_WIDTH_MM * cur_ppm, ISO_CARD_HEIGHT_MM * cur_ppm],
+                [0.0, ISO_CARD_HEIGHT_MM * cur_ppm],
+            ],
+            dtype=np.float32,
+        )
+        H0_cur = cv2.getPerspectiveTransform(card_pts, dst_card)
+        wc = cv2.perspectiveTransform(img_corners, H0_cur)[0]
+        wc_min_x, wc_min_y = int(math.floor(float(wc[:, 0].min()))), int(math.floor(float(wc[:, 1].min())))
+        wc_max_x, wc_max_y = int(math.ceil(float(wc[:, 0].max()))), int(math.ceil(float(wc[:, 1].max())))
+
+        min_x = max(wc_min_x, -int(round(pad_x_mm * cur_ppm)))
+        max_x = min(wc_max_x, int(round((ISO_CARD_WIDTH_MM + pad_x_mm) * cur_ppm)))
+        min_y = max(wc_min_y, -int(round(pad_y_mm * cur_ppm)))
+        max_y = min(wc_max_y, int(round((ISO_CARD_HEIGHT_MM + pad_y_mm) * cur_ppm)))
+
+        # Kart alanı her zaman pencere içinde kalsın
+        card_max_x = int(round(ISO_CARD_WIDTH_MM * cur_ppm))
+        card_max_y = int(round(ISO_CARD_HEIGHT_MM * cur_ppm))
+        if max_x - min_x < 100 or min_x > 0 or max_x < card_max_x:
+            min_x = min(wc_min_x, -int(round(50.0 * cur_ppm)))
+            max_x = max(wc_max_x, card_max_x + int(round(50.0 * cur_ppm)))
+        if max_y - min_y < 100 or min_y > 0 or max_y < card_max_y:
+            min_y = min(wc_min_y, -int(round(50.0 * cur_ppm)))
+            max_y = max(wc_max_y, card_max_y + int(round(50.0 * cur_ppm)))
+        return H0_cur, min_x, min_y, max_x, max_y
+
+    H0, min_x, min_y, max_x, max_y = _compute_warp_window(ppm)
+    max_dim = max(max_x - min_x, max_y - min_y)
+    if max_dim > 3600:
+        ppm = ppm * (3600.0 / float(max_dim))
+        H0, min_x, min_y, max_x, max_y = _compute_warp_window(ppm)
+
+    out_w = max(100, max_x - min_x)
+    out_h = max(100, max_y - min_y)
+    T = np.array([[1.0, 0.0, -float(min_x)], [0.0, 1.0, -float(min_y)], [0.0, 0.0, 1.0]], dtype=np.float64)
+    H = T @ H0
+
+    metric_img = cv2.warpPerspective(
+        img,
+        H,
+        (out_w, out_h),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    src_valid = np.full((h, w), 255, dtype=np.uint8)
+    inframe_mask = cv2.warpPerspective(
+        src_valid,
+        H,
+        (out_w, out_h),
+        flags=cv2.INTER_NEAREST,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
+    erode_px = max(6, int(round(0.8 * ppm)))
+    inframe_mask = cv2.erode(
+        inframe_mask,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_px * 2 + 1, erode_px * 2 + 1)),
+    )
+    metric_card_pts = cv2.perspectiveTransform(card_pts.reshape(1, 4, 2), H)[0]
+    return metric_img, H, ppm, card_pts, metric_card_pts, w_px, detector_used, inframe_mask
+
+
+def _pick_best_key_contour(
+    fg_mask: np.ndarray,
+    card_center: np.ndarray,
+    ppm: float,
+) -> Tuple[Optional[np.ndarray], List[Tuple[float, float, float]]]:
+    h, w = fg_mask.shape[:2]
+    cnts, _ = cv2.findContours(fg_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    best_cnt = None
+    best_rank = -1e9
+    summaries: List[Tuple[float, float, float]] = []
+
+    for c in cnts:
+        area_mm2 = cv2.contourArea(c) / (ppm * ppm)
+        rect = cv2.minAreaRect(c)
+        rw_mm = max(rect[1]) / ppm
+        rh_mm = min(rect[1]) / ppm
+        if area_mm2 >= 20.0:
+            summaries.append((round(area_mm2, 1), round(rw_mm, 1), round(rh_mm, 1)))
+        if not (80.0 <= area_mm2 <= 5000.0):
+            continue
+        bx, by, bw, bh = cv2.boundingRect(c)
+        if bx <= 2 or by <= 2 or bx + bw >= w - 2 or by + bh >= h - 2:
+            continue
+        aspect = rw_mm / max(1.0, rh_mm)
+        if 18.0 <= rw_mm <= 115.0 and 5.5 <= rh_mm <= 48.0 and aspect >= 1.15:
+            cx, cy = rect[0]
+            dist_mm = float(np.hypot(cx - card_center[0], cy - card_center[1])) / ppm
+            # Makul anahtar alanı (200..2200 mm²) ve karta yakınlık tercih edilir
+            size_bonus = 1000.0 if 200.0 <= area_mm2 <= 2200.0 else 0.0
+            rank = size_bonus + min(area_mm2, 1800.0) - dist_mm * 3.0
+            if rank > best_rank:
+                best_rank = rank
+                best_cnt = c
+
+    summaries.sort(key=lambda t: t[0], reverse=True)
+    return best_cnt, summaries[:5]
+
+
+def _find_key_contour_in_metric(
+    metric_img: np.ndarray,
+    metric_card_pts: np.ndarray,
+    ppm: float,
+    inframe_mask: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """
+    Metrik düzlemde referans kartı (+2.8mm güvenlik marjını) ve eğri görüntü sınırlarını
+    maskeleyerek anahtarı 3 kademeli adaptif geçişle tespit eder.
+    """
+    h, w = metric_img.shape[:2]
+    valid_mask = inframe_mask.copy() if inframe_mask is not None else np.full((h, w), 255, dtype=np.uint8)
+    cv2.fillPoly(valid_mask, [metric_card_pts.astype(np.int32)], 0)
+    m_px = max(4, int(round(2.8 * ppm)))
+    valid_mask = cv2.erode(
+        valid_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (m_px * 2 + 1, m_px * 2 + 1))
+    )
+
+    score = _lab_fg_score(metric_img, valid_mask=valid_mask)
+    v_s = score[valid_mask > 0]
+    if len(v_s) == 0:
+        raise ValueError("Referans kart dışında anahtar aranabilecek alan bulunamadı.")
+
+    med_s = float(np.median(v_s))
+    mad_s = float(np.median(np.abs(v_s - med_s))) + 1.0
+    thr1 = max(12.0, min(30.0, med_s + 4.0 * mad_s))
+    card_center = metric_card_pts.mean(axis=0)
+
+    k_sz = max(5, int(round(ppm * 1.0)) | 1)
+    k_cl = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_sz, k_sz))
+
+    # Geçiş 1: Lab + Canny (parlak nikel/pirinç anahtarlar için en iyi)
+    gray = cv2.cvtColor(metric_img, cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(cv2.GaussianBlur(gray, (5, 5), 0), 28, 90)
+    edges_d = cv2.dilate(edges, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)), iterations=1)
+    fg1 = cv2.bitwise_and(((score > thr1) | (edges_d > 0)).astype(np.uint8) * 255, valid_mask)
+    fg1 = cv2.morphologyEx(fg1, cv2.MORPH_CLOSE, k_cl, iterations=1)
+    best_cnt, sum1 = _pick_best_key_contour(fg1, card_center, ppm)
+    if best_cnt is not None:
+        return best_cnt
+
+    # Geçiş 2: Yalnızca Lab skoru (dokulu ahşap/mermer masalarda Canny arka planı birleştirdiğinde)
+    fg2 = cv2.bitwise_and((score > thr1).astype(np.uint8) * 255, valid_mask)
+    fg2 = cv2.morphologyEx(fg2, cv2.MORPH_CLOSE, k_cl, iterations=1)
+    best_cnt, sum2 = _pick_best_key_contour(fg2, card_center, ppm)
+    if best_cnt is not None:
+        return best_cnt
+
+    # Geçiş 3: Maske içi Otsu (düşük kontrast / farklı aydınlatma için)
+    s_max = max(25.0, float(np.percentile(v_s, 99.5)))
+    v_u8 = np.clip(v_s * (255.0 / s_max), 0, 255).astype(np.uint8)
+    otsu_val, _ = cv2.threshold(v_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    thr3 = max(10.0, float(otsu_val) * s_max / 255.0)
+    fg3 = cv2.bitwise_and((score > thr3).astype(np.uint8) * 255, valid_mask)
+    fg3 = cv2.morphologyEx(fg3, cv2.MORPH_CLOSE, k_cl, iterations=1)
+    best_cnt, sum3 = _pick_best_key_contour(fg3, card_center, ppm)
+    if best_cnt is not None:
+        return best_cnt
+
+    logger.warning(
+        "Key detection failed: metric_shape=%s ppm=%.2f med_s=%.2f mad_s=%.2f thr1=%.2f thr3=%.2f "
+        "p1_top=%s p2_top=%s p3_top=%s",
+        metric_img.shape,
+        ppm,
+        med_s,
+        mad_s,
+        thr1,
+        thr3,
+        sum1,
+        sum2,
+        sum3,
+    )
+    raise ValueError(
+        "Görüntüde referans kart yanında anahtar tespit edilemedi. "
+        "Lütfen anahtarın tamamının karttan en az 5mm uzakta ve kadraj içinde olduğundan emin olun."
+    )
+
+
+def detect_card_and_key(
+    img: np.ndarray, yolo_weights_path: Optional[str] = None
+) -> Tuple[np.ndarray, Tuple[int, int, int, int], str]:
+    """
+    Geriye dönük uyumlu yardımcı: Referans kartın 4 köşesini ve orijinal görüntüdeki
+    anahtar bounding box (x, y, w, h) değerini döndürür.
+    """
+    metric_img, H, ppm, card_pts, metric_card_pts, _, detector_used, inframe_mask = (
+        _detect_card_and_warp_metric(img, yolo_weights_path)
+    )
+    key_cnt = _find_key_contour_in_metric(metric_img, metric_card_pts, ppm, inframe_mask=inframe_mask)
+    H_inv = np.linalg.inv(H)
+    pts_orig = cv2.perspectiveTransform(key_cnt.reshape(-1, 1, 2).astype(np.float32), H_inv)
+    kx, ky, kw, kh = cv2.boundingRect(pts_orig.astype(np.int32))
+    return card_pts, (kx, ky, kw, kh), detector_used
 
 
 def calibrate_and_rectify(
@@ -269,8 +695,171 @@ def calibrate_and_rectify(
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=border_val,
     )
-
     return warped_img, homography_matrix, k, card_pixel_width
+
+
+def _segment_and_extract_edges(
+    crop: np.ndarray, ppm: float
+) -> Tuple[np.ndarray, np.ndarray, int, int, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Hizalanmış anahtar ROI üzerinde:
+    - Kenar aykırı değerlerinden arındırılmış Lab arka plan + Canny ile bağlantılı silüet çıkarır
+      (parlak nikel/gümüş anahtarlar asla bölünmez).
+    - Her sütunda yönlü dikey gradyan (dy_dist) ve 3 noktalı parabolik alt-piksel enterpolasyonla
+      düşen gölgeyi tamamen temizler.
+    Dönüş: (raw_mask, solid, x0, x1, y_top, y_bot, dx_dist)
+    """
+    ch_, cw_ = crop.shape[:2]
+    lab = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB).astype(np.float32)
+    b_px = np.concatenate(
+        [
+            lab[:4, :, :].reshape(-1, 3),
+            lab[-4:, :, :].reshape(-1, 3),
+            lab[:, :4, :].reshape(-1, 3),
+            lab[:, -4:, :].reshape(-1, 3),
+        ],
+        axis=0,
+    )
+    bg0 = np.median(b_px, axis=0)
+    b_d0 = np.sqrt((b_px[:, 0] - bg0[0]) ** 2 + 2.0 * ((b_px[:, 1] - bg0[1]) ** 2 + (b_px[:, 2] - bg0[2]) ** 2))
+    inliers = b_px[b_d0 <= float(np.percentile(b_d0, 80))]
+    bg = np.median(inliers, axis=0) if len(inliers) > 10 else bg0
+    b_ref = inliers if len(inliers) > 10 else b_px
+
+    dL = lab[:, :, 0] - bg[0]
+    da = lab[:, :, 1] - bg[1]
+    db = lab[:, :, 2] - bg[2]
+    dist = np.sqrt(dL**2 + 2.5 * (da**2 + db**2))
+    b_dist = np.sqrt(
+        (b_ref[:, 0] - bg[0]) ** 2 + 2.5 * ((b_ref[:, 1] - bg[1]) ** 2 + (b_ref[:, 2] - bg[2]) ** 2)
+    )
+
+    thr_lo = max(12.0, min(26.0, float(np.percentile(b_dist, 95)) + 8.0))
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    g_blur = cv2.GaussianBlur(gray, (3, 3), 0.7)
+    edges = cv2.Canny(g_blur, 25, 80)
+    edges_d = cv2.dilate(edges, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)), iterations=1)
+
+    raw_fg = (dist > thr_lo).astype(np.uint8) * 255
+    m = ((dist > thr_lo) | (edges_d > 0)).astype(np.uint8) * 255
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)), iterations=1)
+
+    cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not cnts:
+        raise DimpleKeyHardwareError("Anahtar silüeti ayrıştırılamadı.")
+
+    interior = [
+        c
+        for c in cnts
+        if cv2.contourArea(c) > 50
+        and not (
+            cv2.boundingRect(c)[0] <= 1
+            or cv2.boundingRect(c)[1] <= 1
+            or cv2.boundingRect(c)[0] + cv2.boundingRect(c)[2] >= cw_ - 2
+            or cv2.boundingRect(c)[1] + cv2.boundingRect(c)[3] >= ch_ - 2
+        )
+    ]
+    main = max(interior if interior else cnts, key=cv2.contourArea)
+    solid = np.zeros_like(m)
+    cv2.drawContours(solid, [main], -1, 255, -1)
+
+    dist_s = cv2.GaussianBlur(dist, (3, 3), 0.7)
+    dy_dist = cv2.Sobel(dist_s, cv2.CV_32F, 0, 1, ksize=3)
+    dx_dist = cv2.Sobel(dist_s, cv2.CV_32F, 1, 0, ksize=3)
+    chroma = np.sqrt(da**2 + db**2)
+    chroma_s = cv2.GaussianBlur(chroma, (3, 3), 0.7)
+    dy_chroma = cv2.Sobel(chroma_s, cv2.CV_32F, 0, 1, ksize=3)
+    dy_gray = np.abs(cv2.Sobel(g_blur, cv2.CV_32F, 0, 1, ksize=3))
+
+    valid_cols = np.where(np.any(solid > 0, axis=0))[0]
+    if len(valid_cols) < 20:
+        raise DimpleKeyHardwareError("Yetersiz 2D anahtar profili: Anahtar silüeti çok kısa.")
+
+    x0 = int(valid_cols[0])
+    x1 = int(valid_cols[-1])
+    yt = np.zeros(x1 - x0 + 1, dtype=np.float64)
+    yb = np.zeros(x1 - x0 + 1, dtype=np.float64)
+    for idx, c in enumerate(range(x0, x1 + 1)):
+        fg_rows = np.where(solid[:, c] > 0)[0]
+        if len(fg_rows) > 0:
+            yt[idx] = float(fg_rows[0])
+            yb[idx] = float(fg_rows[-1])
+        elif idx > 0:
+            yt[idx] = yt[idx - 1]
+            yb[idx] = yb[idx - 1]
+
+    # Yumuşak düşen gölgeleri tamamen geçip gerçek metal kenara oturmak için içe doğru 2.0mm arama
+    w_out = max(2, int(round(0.35 * ppm)))
+    w_in = max(4, int(round(2.0 * ppm)))
+    for i, c in enumerate(range(x0, x1 + 1)):
+        mid_y = int(round(0.5 * (yt[i] + yb[i])))
+
+        # Üst kenar: dışarıdan içeriye (+dy_dist maksimumu)
+        y_c = int(round(yt[i]))
+        lo = max(1, y_c - w_out)
+        hi = min(ch_ - 2, y_c + w_in + 1)
+        hi = min(hi, max(lo + 3, mid_y))
+        if hi > lo + 2:
+            prof = dy_dist[lo:hi, c]
+            pk = int(np.argmax(prof))
+            y_best: Optional[float] = None
+            if float(prof[pk]) > 8.0:
+                off = 0.0
+                if 0 < pk < len(prof) - 1:
+                    a, b, d = float(prof[pk - 1]), float(prof[pk]), float(prof[pk + 1])
+                    denom = a - 2.0 * b + d
+                    if abs(denom) > 1e-6:
+                        off = float(np.clip(0.5 * (a - d) / denom, -0.5, 0.5))
+                y_best = lo + pk + off
+                # Renksiz (chroma≈0) yumuşak gölgede kalmışsa ve daha içte net metal renk sınırı varsa ona otur
+                y_chk = int(np.clip(round(y_best), 0, ch_ - 1))
+                if float(prof[pk]) < 45.0 and float(chroma[y_chk, c]) < 1.5 and y_chk + 1 < hi:
+                    c_prof = dy_chroma[y_chk:hi, c]
+                    pk_c = int(np.argmax(c_prof))
+                    if float(c_prof[pk_c]) >= 4.0:
+                        y_best = float(y_chk + pk_c)
+            else:
+                pg = dy_gray[lo:hi, c]
+                pk2 = int(np.argmax(pg))
+                if float(pg[pk2]) > 15.0:
+                    y_best = float(lo + pk2)
+            if y_best is not None:
+                yt[i] = y_best
+
+        # Alt kenar: içeriden dışarıya (-dy_dist maksimumu)
+        y_c = int(round(yb[i]))
+        lo = max(1, y_c - w_in)
+        hi = min(ch_ - 2, y_c + w_out + 1)
+        lo = max(lo, min(hi - 3, mid_y))
+        if hi > lo + 2:
+            prof = -dy_dist[lo:hi, c]
+            pk = int(np.argmax(prof))
+            y_best = None
+            if float(prof[pk]) > 8.0:
+                off = 0.0
+                if 0 < pk < len(prof) - 1:
+                    a, b, d = float(prof[pk - 1]), float(prof[pk]), float(prof[pk + 1])
+                    denom = a - 2.0 * b + d
+                    if abs(denom) > 1e-6:
+                        off = float(np.clip(0.5 * (a - d) / denom, -0.5, 0.5))
+                y_best = lo + pk + off
+                y_chk = int(np.clip(round(y_best), 0, ch_ - 1))
+                if float(prof[pk]) < 45.0 and float(chroma[y_chk, c]) < 1.5 and lo < y_chk:
+                    c_prof = -dy_chroma[lo : y_chk + 1, c]
+                    pk_c = int(np.argmax(c_prof))
+                    if float(c_prof[pk_c]) >= 4.0:
+                        y_best = float(lo + pk_c)
+            else:
+                pg = dy_gray[lo:hi, c]
+                pk2 = int(np.argmax(pg))
+                if float(pg[pk2]) > 15.0:
+                    y_best = float(lo + pk2)
+            if y_best is not None:
+                yb[i] = y_best
+
+    yt = median_filter(yt, size=3)
+    yb = median_filter(yb, size=3)
+    return raw_fg, solid, x0, x1, yt, yb, dx_dist
 
 
 def detect_key_brand_from_bow(roi_bgr: np.ndarray, shoulder_offset: int) -> Optional[str]:
@@ -282,19 +871,25 @@ def detect_key_brand_from_bow(roi_bgr: np.ndarray, shoulder_offset: int) -> Opti
     if ocr is None:
         return None
 
-    h_roi, w_roi = roi_bgr.shape[:2]
+    _, w_roi = roi_bgr.shape[:2]
     bow_end = max(shoulder_offset, min(w_roi, int(w_roi * 0.52)))
     if bow_end < 15:
         return None
 
     bow_crop = roi_bgr[:, :bow_end]
-    # Kabartma metal yazıyı belirginleştirmek için 4x büyütme
-    bow_up = cv2.resize(bow_crop, (0, 0), fx=4.0, fy=4.0, interpolation=cv2.INTER_CUBIC)
+    scale = 4.0 if bow_crop.shape[1] < 160 else 2.5
+    bow_up = cv2.resize(bow_crop, (0, 0), fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    # Kabartma yazıyı belirginleştirmek için CLAHE kontrast güçlendirmeli kopya
+    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(6, 6))
+    bow_gray_eq = clahe.apply(cv2.cvtColor(bow_up, cv2.COLOR_BGR2GRAY))
+    bow_eq = cv2.cvtColor(bow_gray_eq, cv2.COLOR_GRAY2BGR)
 
     candidates = [
         bow_up,
         cv2.rotate(bow_up, cv2.ROTATE_90_CLOCKWISE),
         cv2.rotate(bow_up, cv2.ROTATE_90_COUNTERCLOCKWISE),
+        cv2.rotate(bow_eq, cv2.ROTATE_90_CLOCKWISE),
+        cv2.rotate(bow_eq, cv2.ROTATE_90_COUNTERCLOCKWISE),
     ]
 
     detected_tokens: List[str] = []
@@ -314,20 +909,21 @@ def detect_key_brand_from_bow(roi_bgr: np.ndarray, shoulder_offset: int) -> Opti
         if token in KNOWN_KEY_BRANDS:
             return KNOWN_KEY_BRANDS[token]
         for key_pat, canonical in KNOWN_KEY_BRANDS.items():
-            if key_pat in token:
+            if len(key_pat) >= 4 and key_pat in token:
                 return canonical
 
-    # Bulanık eşleştirme (örn. kabartma metalde 'BMETES' -> 'BAYTEC' -> 'BAY-TEC')
     best_brand: Optional[str] = None
     best_score: float = 0.0
     for token in detected_tokens:
         for key_pat, canonical in KNOWN_KEY_BRANDS.items():
+            if len(key_pat) < 4:
+                continue  # 3 harfli markalar (ITO, BKS, DAF, HOK) yanlış bulanık eşleşmesin
             score = difflib.SequenceMatcher(None, token, key_pat).ratio()
             if score > best_score:
                 best_score = score
                 best_brand = canonical
 
-    if best_brand and best_score >= 0.60:
+    if best_brand and best_score >= 0.72:
         return best_brand
 
     if detected_tokens:
@@ -337,13 +933,13 @@ def detect_key_brand_from_bow(roi_bgr: np.ndarray, shoulder_offset: int) -> Opti
 
 def _check_for_dimple_key(
     blade_mask: np.ndarray,
-    blade_height_variation_px: float,
+    blade_height_variation_mm: float,
     profile_type: str,
 ) -> None:
     """
     Z ekseninde çukurları olan bilyalı anahtarları (dimple key) tespit eder.
-    Yalnızca namlu (blade) bölgesini inceler; anahtar başındaki (bow) marka kabartmalarını
-    veya tırtıklı desenleri bilya çukuru olarak algılamaz.
+    Yalnızca namlu (blade) bölgesinin doldurulmamış (un-filled) maskesini inceler;
+    anahtar başındaki (bow) marka kabartmalarını veya tırtıklı desenleri bilya çukuru olarak algılamaz.
     """
     if profile_type.strip().upper() in {"DIMPLE", "BILYALI", "DIMPLE-KEY"}:
         raise DimpleKeyHardwareError(
@@ -351,8 +947,8 @@ def _check_for_dimple_key(
             "2D optik profilometri ile kesilemez."
         )
 
-    # Eğer namlu kenarında gerçek diş kesimleri varsa (variation >= 3.0 px), bu bir bilyalı anahtar değildir
-    if blade_height_variation_px >= 3.0:
+    # Eğer namlu kenarında gerçek diş kesimleri varsa (> 0.40 mm), bilyalı anahtar değildir
+    if blade_height_variation_mm >= 0.40:
         return
 
     contours, hierarchy = cv2.findContours(
@@ -375,6 +971,378 @@ def _check_for_dimple_key(
             )
 
 
+def _extract_aligned_key_metrics(
+    metric_img: np.ndarray,
+    key_cnt: np.ndarray,
+    ppm: float,
+    profile_type: str = "AUTO",
+) -> Tuple[List[float], List[float], np.ndarray, Optional[str], Dict[str, Any], np.ndarray]:
+    """
+    Metrik düzlemde tespit edilen anahtarı yataya döndürür, düz sırt (spine) eksenine
+    hassas hizalar ve tüm ölçümleri (X=0 omuz, sırt referanslı namlu eni, kesim derinlikleri,
+    kalan et kalınlıkları, yatay X ve ΔX) çıkarır.
+    """
+    rect = cv2.minAreaRect(key_cnt)
+    (cx, cy), (rw, rh), ang = rect
+    if rw < rh:
+        ang += 90.0
+        rw, rh = rh, rw
+
+    pad = int(round(6.0 * ppm))
+    cw = max(40, int(round(rw)) + 2 * pad)
+    ch = max(40, int(round(rh)) + 2 * pad)
+    M = cv2.getRotationMatrix2D((cx, cy), ang, 1.0)
+    M[0, 2] += cw / 2.0 - cx
+    M[1, 2] += ch / 2.0 - cy
+    roi = cv2.warpAffine(metric_img, M, (cw, ch), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+
+    raw_fg, solid, x0, x1, yt, yb, dx_dist = _segment_and_extract_edges(roi, ppm)
+    hs = yb - yt
+    # Baş (bow) sağdaysa 180° çevir (yazı yönü OCR için korunur)
+    if float(np.median(hs[2 * len(hs) // 3 :])) > float(np.median(hs[: len(hs) // 3])) * 1.25:
+        roi = cv2.rotate(roi, cv2.ROTATE_180)
+        raw_fg, solid, x0, x1, yt, yb, dx_dist = _segment_and_extract_edges(roi, ppm)
+
+    # Düz sırt (spine) hattına hassas hizalama (en fazla 2 tur)
+    for _ in range(2):
+        n_cur = len(yt)
+        b0, b1 = int(n_cur * 0.56), int(n_cur * 0.88)
+        if b1 <= b0 + 5:
+            break
+        xs_b = np.arange(b0, b1, dtype=np.float32)
+
+        def _fit_edge_res(ys_arr: np.ndarray) -> Tuple[float, float]:
+            pts_e = np.column_stack([xs_b, ys_arr[b0:b1]]).astype(np.float32)
+            vx, vy, lx, ly = cv2.fitLine(pts_e, cv2.DIST_HUBER, 0, 0.01, 0.01).flatten()
+            sl = float(vy / (vx + 1e-9))
+            res = float(np.percentile(np.abs(ys_arr[b0:b1] - (ly + sl * (xs_b - lx))), 85))
+            return sl, res
+
+        s_top, r_top = _fit_edge_res(yt)
+        s_bot, r_bot = _fit_edge_res(yb)
+        fine_deg = math.degrees(math.atan(s_bot if r_bot < r_top else s_top))
+        if 0.10 < abs(fine_deg) < 15.0:
+            M2 = cv2.getRotationMatrix2D((roi.shape[1] / 2.0, roi.shape[0] / 2.0), fine_deg, 1.0)
+            roi = cv2.warpAffine(
+                roi, M2, (roi.shape[1], roi.shape[0]), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
+            )
+            raw_fg, solid, x0, x1, yt, yb, dx_dist = _segment_and_extract_edges(roi, ppm)
+        else:
+            break
+
+    h_total_mm = (yb - yt) / ppm
+    n = len(h_total_mm)
+    b0, b1 = int(n * 0.56), int(n * 0.88)
+    top_var = float(np.percentile(yt[b0:b1], 95) - np.percentile(yt[b0:b1], 5))
+    bot_var = float(np.percentile(yb[b0:b1], 95) - np.percentile(yb[b0:b1], 5))
+    teeth_on_top = top_var >= bot_var
+
+    # Düz sırt referans satırı (y_spine_ref): omuz tarafındaki sırt kavisinin namlu enini şişirmesini önler!
+    spine_edge = yb if teeth_on_top else yt
+    y_spine_ref = float(np.median(spine_edge[b0:b1]))
+    h_from_spine_mm = (
+        (y_spine_ref - yt) / ppm if teeth_on_top else (yb - y_spine_ref) / ppm
+    )
+
+    # Omuz (X=0) tespiti: yaka çıkıntısı düşüş bölgesi + dik omuz için -dx_dist gradyan tepesi
+    bow_peak_idx = int(np.argmax(h_total_mm[: max(10, int(n * 0.55))]))
+    blade_h_est = float(np.percentile(h_from_spine_mm[b0:b1], 95))
+    last_collar_idx = bow_peak_idx
+    for i in range(bow_peak_idx, int(n * 0.62)):
+        if h_from_spine_mm[i] > blade_h_est + 0.70:
+            last_collar_idx = i
+
+    if teeth_on_top:
+        blade_edge_row = y_spine_ref - blade_h_est * ppm
+        ov_y1 = max(1, int(round(blade_edge_row - 1.8 * ppm)))
+        ov_y2 = max(ov_y1 + 2, int(round(blade_edge_row - 0.35 * ppm)))
+    else:
+        blade_edge_row = y_spine_ref + blade_h_est * ppm
+        ov_y1 = min(roi.shape[0] - 3, int(round(blade_edge_row + 0.35 * ppm)))
+        ov_y2 = min(roi.shape[0] - 1, max(ov_y1 + 2, int(round(blade_edge_row + 1.8 * ppm))))
+
+    lo_s = max(bow_peak_idx, last_collar_idx - int(round(1.8 * ppm)))
+    hi_s = min(int(n * 0.65), last_collar_idx + int(round(0.8 * ppm)))
+    h_sm = gaussian_filter1d(h_from_spine_mm, sigma=max(0.8, 0.12 * ppm))
+    dh = np.gradient(h_sm)
+    if hi_s > lo_s + 2 and ov_y2 > ov_y1:
+        c_lo = max(0, x0 + lo_s)
+        c_hi = min(dx_dist.shape[1], x0 + hi_s)
+        if c_hi > c_lo + 2:
+            ov_prof = np.mean(-dx_dist[ov_y1:ov_y2, c_lo:c_hi], axis=0)
+            pk_ov = int(np.argmax(ov_prof))
+            if float(ov_prof[pk_ov]) > 18.0:
+                shoulder_idx = lo_s + pk_ov
+            else:
+                shoulder_idx = lo_s + int(np.argmin(dh[lo_s:hi_s]))
+        else:
+            shoulder_idx = lo_s + int(np.argmin(dh[lo_s:hi_s]))
+    else:
+        shoulder_idx = last_collar_idx
+
+    bh = h_from_spine_mm[shoulder_idx:]
+    b_top = yt[shoulder_idx:]
+    b_bot = yb[shoulder_idx:]
+    blade_len_mm = float(len(bh) / ppm)
+
+    if len(bh) < max(15, int(round(6.0 * ppm))):
+        raise DimpleKeyHardwareError(
+            "Omuz (X=0) referansından sonra yeterli namlu profili bulunamadı."
+        )
+
+    # Doldurulmamış namlu maskesi üzerinde bilyalı anahtar (dimple) kontrolü
+    blade_raw_mask = raw_fg[:, x0 + shoulder_idx : x1 + 1]
+    active_prelim = max(12, int(len(bh) * 0.86))
+    blade_variation_mm = float(
+        np.percentile(bh[:active_prelim], 95) - np.percentile(bh[:active_prelim], 5)
+    )
+    _check_for_dimple_key(blade_raw_mask, blade_variation_mm, profile_type)
+
+    # Kesilmemiş namlu eni (Uncut Blade Width):
+    # İlk diş derin olsa bile (örn. rand_6), [0.25mm .. 2.2mm] aralığındaki düz boyun örneklerini yakala!
+    bh_sm = gaussian_filter1d(bh, sigma=max(0.8, 0.12 * ppm))
+    dbh = np.gradient(bh_sm) * ppm
+    neck_start = max(1, int(round(0.25 * ppm)))
+    neck_end = min(len(bh), int(round(2.2 * ppm)))
+    neck_samples = [
+        float(bh[i])
+        for i in range(neck_start, neck_end)
+        if abs(float(dbh[i])) < 0.35 and float(bh[i]) <= blade_h_est + 1.0
+    ]
+    body_s = min(len(bh) - 1, int(round(1.5 * ppm)))
+    body_e = max(body_s + 2, int(len(bh) * 0.86))
+    body_max_w = float(np.percentile(bh[body_s:body_e], 97))
+    if len(neck_samples) >= 3:
+        neck_w = float(np.percentile(neck_samples, 85))
+        blade_w = max(neck_w, body_max_w)
+    else:
+        # Tüm dişlerin derin olup ilk diş yanağının omuzdan hemen sonra başladığı durumlarda (örn. rand_6)
+        # omuzdan 0.30..0.55 mm sonraki boyun noktasını dahil et (yaka çıkıntısının altında olmak şartıyla).
+        early_lo = max(1, int(round(0.28 * ppm)))
+        early_hi = min(len(bh), max(early_lo + 1, int(round(0.55 * ppm))))
+        early_vals = [float(v) for v in bh[early_lo:early_hi] if float(v) <= blade_h_est + 1.2]
+        blade_w = max(body_max_w, max(early_vals)) if early_vals else body_max_w
+
+    cut_depth = np.maximum(0.0, blade_w - bh)
+
+    # Sağdan sola uç pahı (tip bevel) başlangıcı
+    spine_y = b_bot if teeth_on_top else b_top
+    tip_spine_idx = len(bh) - 1
+    for i in range(len(bh) - 1, int(len(bh) * 0.68), -1):
+        if abs(float(spine_y[i]) - y_spine_ref) / ppm <= 0.40:
+            tip_spine_idx = i
+            break
+    tip_cut_idx = len(bh) - 1
+    for i in range(len(bh) - 1, int(len(bh) * 0.68), -1):
+        if float(cut_depth[i]) <= blade_w * 0.52:
+            tip_cut_idx = i
+            break
+    active_end = min(tip_spine_idx, tip_cut_idx)
+    active_end = max(int(len(bh) * 0.78), min(len(bh) - 2, active_end))
+
+    cd_s = gaussian_filter1d(cut_depth[:active_end], sigma=max(1.0, 0.14 * ppm))
+    grad_d = np.gradient(cd_s) * ppm
+    curv_d = np.gradient(grad_d) * ppm
+
+    min_dist_px = max(4, int(round(2.2 * ppm)))
+    pks, props = find_peaks(cd_s, prominence=0.08, distance=min_dist_px, height=0.16)
+    centered_pks: List[float] = []
+    for p in pks:
+        val = float(cd_s[p])
+        l_i, r_i = int(p), int(p)
+        while l_i > 0 and float(cd_s[l_i - 1]) >= val - 0.08:
+            l_i -= 1
+        while r_i < len(cd_s) - 1 and float(cd_s[r_i + 1]) >= val - 0.08:
+            r_i += 1
+        centered_pks.append(0.5 * (l_i + r_i))
+    pk_mm = np.array(centered_pks, dtype=float) / ppm
+    pk_prom = props["prominences"]
+
+    if blade_variation_mm < 0.28 and len(pks) < 4:
+        raise DimpleKeyHardwareError(
+            f"Donanım/Profil Kısıtlaması: Yetersiz 2D diş profili ({len(pks)} çukur bulundu, en az 4 gerekli)."
+        )
+
+    # Aday pin sayıları: profilde açıkça belirtilmişse onu kullan, aksi halde [5, 6]
+    norm_prof = profile_type.strip().upper()
+    if "5" in norm_prof:
+        n_cands = [5]
+    elif "6" in norm_prof:
+        n_cands = [6]
+    else:
+        n_cands = [5, 6]
+
+    active_mm = active_end / ppm
+    # 0.28 mm eşiği boyun gürültüsünün ilk istasyonu erkene çekmesini önler (örn. rand_4)
+    cut_idx = np.where(cd_s > 0.28)[0]
+    first_cut_mm = float(cut_idx[0] / ppm) if len(cut_idx) > 0 else 2.8
+
+    best_score = -1e9
+    best_stations_mm: Optional[np.ndarray] = None
+    for N in n_cands:
+        x0_lo = max(2.2, first_cut_mm - 0.3)
+        x0_hi = max(x0_lo + 0.5, min(5.8, first_cut_mm + 2.8))
+        x0_grid = np.linspace(x0_lo, x0_hi, 34)
+        p_lo = max(2.5, (active_mm - 8.5) / max(1, N - 1))
+        p_hi = min(5.0, (active_mm - 1.0) / max(1, N - 1))
+        if p_lo >= p_hi:
+            p_lo, p_hi = 2.5, 4.8
+        p_grid = np.linspace(p_lo, p_hi, 40)
+
+        for x0_m in x0_grid:
+            for p_m in p_grid:
+                xs_m = x0_m + np.arange(N) * p_m
+                if xs_m[-1] > active_mm - 0.25:
+                    continue
+                idxs = np.round(xs_m * ppm).astype(int)
+                if np.any(idxs < 1) or np.any(idxs >= len(cd_s) - 1):
+                    continue
+                sl = np.abs(grad_d[idxs])
+                cv = curv_d[idxs]
+                d_at = cd_s[idxs]
+
+                # Ortalama-normalize skor (6 pimli ızgara gereksiz bonus almasın)
+                sc = -float(np.mean(np.minimum(sl, 1.5)) * 12.0)
+                sc -= float(np.mean(np.maximum(0.0, cv - 0.18)) * 8.0)
+                # Kesilmemiş düz kuyruğa veya eğimli yanağa düşen sahte pinleri güçlü cezalandır
+                sc -= float(np.sum(d_at < 0.22)) * 8.0
+                sc -= float(np.sum(sl > 0.45)) * 2.5
+
+                matched_st = 0
+                for pm, pr in zip(pk_mm, pk_prom):
+                    dmin = float(np.min(np.abs(xs_m - pm)))
+                    w_pr = min(2.0, float(pr) + 0.30)
+                    if dmin < 0.60:
+                        sc += 6.0 * w_pr * (1.0 - dmin / 0.60)
+                        matched_st += 1
+                    elif float(pr) > 0.22:
+                        sc -= 14.0 * w_pr
+
+                sc += (matched_st / float(N)) * 4.0
+                tail_ref = max(float(pk_mm[-1]) + 1.0, active_mm - 3.5) if len(pk_mm) > 0 else active_mm
+                tail_gap = tail_ref - float(xs_m[-1])
+                if tail_gap > 3.5:
+                    sc -= (tail_gap - 3.5) * 2.5
+                sc -= N * 0.4
+
+                if sc > best_score:
+                    best_score = sc
+                    best_stations_mm = xs_m
+
+    if best_stations_mm is None:
+        N = n_cands[0]
+        best_stations_mm = np.linspace(max(2.5, first_cut_mm + 0.6), max(4.5, active_mm - 1.2), N)
+
+    # Sıkı hizalama: güçlü tepe (>=0.20mm prom, <=0.45mm mesafe) varsa ona otur,
+    # aksi halde ızgara merkezinde ±0.20mm mikro-iyileştirme yap.
+    raw_depths_mm: List[float] = []
+    remaining_heights_mm: List[float] = []
+    valley_positions_mm: List[float] = []
+    valley_roi_pts: List[Tuple[int, int, int, int]] = []
+    win_micro = max(1, int(round(0.20 * ppm)))
+    hw = max(1, int(round(0.16 * ppm)))
+
+    for xm in best_stations_mm:
+        strong_near = [
+            (float(pm), float(pr))
+            for pm, pr in zip(pk_mm, pk_prom)
+            if float(pr) >= 0.20 and abs(float(pm) - float(xm)) <= 0.45
+        ]
+        if strong_near:
+            best_xm = min(strong_near, key=lambda t: abs(t[0] - float(xm)))[0]
+            best_p = int(np.clip(round(best_xm * ppm), 0, active_end - 1))
+        else:
+            c_i = int(np.clip(round(float(xm) * ppm), 1, len(cd_s) - 2))
+            lo = max(1, c_i - win_micro)
+            hi = min(len(cd_s) - 1, c_i + win_micro + 1)
+            loc_cost = np.abs(grad_d[lo:hi]) + np.maximum(0.0, curv_d[lo:hi]) * 0.6
+            best_p = lo + int(np.argmin(loc_cost))
+            best_xm = best_p / ppm
+
+        d_slice = cut_depth[max(0, best_p - hw) : min(active_end, best_p + hw + 1)]
+        # Keskin V-dişlerde tepe noktasını kaybetmeden tek-piksellik gürültüye karşı 75. yüzdelik
+        d_val = float(np.percentile(d_slice, 75)) if strong_near else float(np.median(d_slice))
+        d_val = round(max(0.10, d_val), 2)
+        rem_val = round(max(0.50, blade_w - d_val), 2)
+
+        valley_positions_mm.append(round(float(best_xm), 2))
+        raw_depths_mm.append(d_val)
+        remaining_heights_mm.append(rem_val)
+
+        px_x = x0 + shoulder_idx + best_p
+        if teeth_on_top:
+            px_y = int(round(b_top[best_p]))
+            base_y = int(round(y_spine_ref - blade_w * ppm))
+            sp_y = int(round(y_spine_ref))
+        else:
+            px_y = int(round(b_bot[best_p]))
+            base_y = int(round(y_spine_ref + blade_w * ppm))
+            sp_y = int(round(y_spine_ref))
+        valley_roi_pts.append((px_x, px_y, base_y, sp_y))
+
+    pitch_values_mm = [
+        round(valley_positions_mm[i] - valley_positions_mm[i - 1], 2)
+        for i in range(1, len(valley_positions_mm))
+    ]
+    total_length_mm = round(float(n / ppm), 2)
+    bow_height_mm = round(float(np.max(h_total_mm[: max(1, shoulder_idx)])), 2)
+    blade_length_mm = round(blade_len_mm, 2)
+    blade_width_mm = round(blade_w, 2)
+
+    # OCR marka tespiti: Perspektifi düzeltilmiş ve başı yatay hizalanmış roi üzerinde çok daha net!
+    detected_brand: Optional[str] = None
+    if profile_type.strip().upper() in {"AUTO", "OTOMATIK", "OTOMATİK"}:
+        detected_brand = detect_key_brand_from_bow(roi, x0 + shoulder_idx)
+
+    # 2D teknik vektör çizimi için Omuz (X=0) ve Sırt (Y=0) referanslı milimetrik dış kontur
+    step_sz = max(1, n // 90)
+    sampled_indices = list(range(0, n, step_sz))
+    if sampled_indices[-1] != n - 1:
+        sampled_indices.append(n - 1)
+
+    x_mm_curve: List[float] = []
+    y_upper_mm_curve: List[float] = []
+    y_lower_mm_curve: List[float] = []
+    for idx_c in sampled_indices:
+        x_rel_mm = round(float((idx_c - shoulder_idx) / ppm), 2)
+        if teeth_on_top:
+            u_mm = round(float((y_spine_ref - yt[idx_c]) / ppm), 2)
+            l_mm = round(float((y_spine_ref - yb[idx_c]) / ppm), 2)
+        else:
+            u_mm = round(float((yb[idx_c] - y_spine_ref) / ppm), 2)
+            l_mm = round(float((yt[idx_c] - y_spine_ref) / ppm), 2)
+        x_mm_curve.append(x_rel_mm)
+        y_upper_mm_curve.append(u_mm)
+        y_lower_mm_curve.append(l_mm)
+
+    edges_out = cv2.Canny(cv2.GaussianBlur(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), (5, 5), 0), 50, 150)
+
+    vis_meta: Dict[str, Any] = {
+        "shoulder_x": x0 + shoulder_idx,
+        "key_start_x": x0,
+        "key_end_x": x1,
+        "y_spine_ref": y_spine_ref,
+        "y_uncut_edge": (y_spine_ref - blade_w * ppm) if teeth_on_top else (y_spine_ref + blade_w * ppm),
+        "teeth_on_top": teeth_on_top,
+        "valley_roi_pts": valley_roi_pts,
+        "valley_positions_mm": valley_positions_mm,
+        "total_length_mm": total_length_mm,
+        "bow_height_mm": bow_height_mm,
+        "blade_length_mm": blade_length_mm,
+        "blade_width_mm": blade_width_mm,
+        "remaining_heights_mm": remaining_heights_mm,
+        "pitch_values_mm": pitch_values_mm,
+        "ppm": ppm,
+        "profile_outline_mm": {
+            "x_mm": x_mm_curve,
+            "y_upper_mm": y_upper_mm_curve,
+            "y_lower_mm": y_lower_mm_curve,
+        },
+    }
+
+    return raw_depths_mm, valley_positions_mm, edges_out, detected_brand, vis_meta, roi
+
+
 def extract_key_profile_and_valleys(
     warped_img: np.ndarray,
     key_bbox: Tuple[int, int, int, int],
@@ -383,257 +1351,23 @@ def extract_key_profile_and_valleys(
     ky: Optional[float] = None,
 ) -> Tuple[List[float], List[float], np.ndarray, Optional[str], Dict[str, Any]]:
     """
-    Gri tonlama, GaussianBlur ve Canny ile kenar profilini çıkarır.
-    - Yatay ölçek (kx = k) ve dikey ölçek (ky) ayrı ayrı kullanılarak kamera eğimi telafi edilir.
-    - Anahtar sırtı (spine) referans alınarak eğimden bağımsız (rotation-invariant) namlu yüksekliği,
-      kalan et kalınlığı (kumpas ölçüsü) ve kesim derinliği hesaplanır.
-    - Hem keskin V-çukurlarını hem de gerçek anahtarlardaki basamak/plato dişlerini yakalar.
-    - Anahtar başından (bow) marka bilgisini (örn. BAY-TEC) okur.
+    Geriye dönük uyumlu sarmalayıcı: Verilen key_bbox bölgesini dikdörtgen kontur olarak
+    yeni hizalanmış sırt-referanslı analiz motorundan geçirir.
     """
-    kx_scale = float(k)
-    ky_scale = float(ky) if ky is not None and ky > 0 else kx_scale
-
     kx, ky_box, kw, kh = key_bbox
-    pad = 12
-    h_img, w_img = warped_img.shape[:2]
-    x1 = max(0, kx - pad)
-    y1 = max(0, ky_box - pad)
-    x2 = min(w_img, kx + kw + pad)
-    y2 = min(h_img, ky_box + kh + pad)
-
-    roi_bgr = warped_img[y1:y2, x1:x2]
-    gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
-    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
-    edges = cv2.Canny(blurred, 50, 150)
-
-    raw_mask = _binarize_foreground(gray)
-
-    # Ana dış anahtar konturunu bul ve iç yansımaları doldurarak temiz silüet oluştur
-    cnts, _ = cv2.findContours(raw_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not cnts:
-        raise DimpleKeyHardwareError("Anahtar silüeti ayrıştırılamadı.")
-
-    main_key_cnt = max(cnts, key=cv2.contourArea)
-    solid_mask = np.zeros_like(raw_mask)
-    cv2.drawContours(solid_mask, [main_key_cnt], -1, 255, -1)
-
-    col_has_fg = np.any(solid_mask > 0, axis=0)
-    valid_cols = np.where(col_has_fg)[0]
-    if len(valid_cols) < 20:
-        raise DimpleKeyHardwareError("Yetersiz 2D anahtar profili: Anahtar silüeti çok kısa.")
-
-    x_start = int(valid_cols[0])
-    x_end = int(valid_cols[-1])
-
-    y_top = np.zeros(x_end - x_start + 1, dtype=np.float64)
-    y_bot = np.zeros(x_end - x_start + 1, dtype=np.float64)
-
-    for idx, col in enumerate(range(x_start, x_end + 1)):
-        fg_rows = np.where(solid_mask[:, col] > 0)[0]
-        if len(fg_rows) > 0:
-            y_top[idx] = float(fg_rows[0])
-            y_bot[idx] = float(fg_rows[-1])
-        elif idx > 0:
-            y_top[idx] = y_top[idx - 1]
-            y_bot[idx] = y_bot[idx - 1]
-
-    heights = y_bot - y_top
-    # Eğer anahtar ters (baş sağda, uç solda) konulmuşsa otomatik çevir
-    left_half_med = float(np.median(heights[: len(heights) // 3]))
-    right_half_med = float(np.median(heights[2 * len(heights) // 3 :]))
-    if right_half_med > left_half_med * 1.35:
-        y_top = y_top[::-1].copy()
-        y_bot = y_bot[::-1].copy()
-        heights = y_bot - y_top
-        roi_bgr = cv2.flip(roi_bgr, 1)
-        raw_mask = cv2.flip(raw_mask, 1)
-        solid_mask = cv2.flip(solid_mask, 1)
-
-    # Omuz çıkıntısı (X=0 referans noktası) tespiti:
-    # Kesilmiş namlularda çukurlar medyanı düşürdüğü için, kesilmemiş namlu referansı olarak
-    # sağ yarıdaki (uç pahı hariç) 92. yüzdelik dilimi kullanıyoruz.
-    n_total = len(heights)
-    blade_core_slice = heights[int(n_total * 0.48) : max(int(n_total * 0.55), int(n_total * 0.90))]
-    blade_ref_height = float(np.percentile(blade_core_slice, 92))
-
-    shoulder_offset = 0
-    bow_threshold = max(blade_ref_height * 1.12, blade_ref_height + 2.5)
-    search_limit = int(n_total * 0.58)
-    for i in range(search_limit):
-        if heights[i] > bow_threshold:
-            shoulder_offset = i + 1
-
-    blade_y_top = y_top[shoulder_offset:]
-    blade_y_bot = y_bot[shoulder_offset:]
-    blade_heights = heights[shoulder_offset:]
-
-    if len(blade_heights) < 15:
-        raise DimpleKeyHardwareError(
-            "Omuz (X=0) referansından sonra yeterli namlu profili bulunamadı."
-        )
-
-    # Namlu üzerindeki iç delikleri kontrol etmek için sadece namlu bölgesinin ham maskesini al
-    blade_raw_mask = raw_mask[:, x_start + shoulder_offset : x_end + 1]
-    # Uçtaki son %10 pah kısmını hariç tutarak namlu kalınlık değişimini ölç
-    active_len = max(12, int(len(blade_heights) * 0.89))
-    blade_variation = float(
-        np.percentile(blade_heights[:active_len], 95)
-        - np.percentile(blade_heights[:active_len], 5)
+    ppm = 1.0 / max(1e-6, float(k))
+    key_cnt = np.array(
+        [[[kx, ky_box]], [[kx + kw, ky_box]], [[kx + kw, ky_box + kh]], [[kx, ky_box + kh]]],
+        dtype=np.int32,
     )
-
-    _check_for_dimple_key(blade_raw_mask, blade_variation, profile_type)
-
-    # Dişlerin üst kenarda mı (blade_y_top) yoksa alt kenarda mı (blade_y_bot) olduğunu algıla
-    core_top = blade_y_top[:active_len]
-    core_bot = blade_y_bot[:active_len]
-    top_var = float(np.percentile(core_top, 95) - np.percentile(core_top, 5))
-    bot_var = float(np.percentile(core_bot, 95) - np.percentile(core_bot, 5))
-    teeth_on_top = top_var >= bot_var
-
-    # Kesilmemiş namlu yüksekliği (Uncut Blade Width):
-    # Omuzdan hemen sonraki boyun (ilk 8 piksel) ve aktif namlu üzerindeki en yüksek sırt-taban mesafesi
-    neck_slice = blade_heights[: max(4, min(10, len(blade_heights) // 8))]
-    uncut_blade_height_px = float(
-        max(np.median(neck_slice), np.percentile(blade_heights[:active_len], 95))
+    raw_depths_mm, valley_positions_mm, edges_out, detected_brand, vis_meta, _ = (
+        _extract_aligned_key_metrics(warped_img, key_cnt, ppm, profile_type=profile_type)
     )
-
-    # Eğimden bağımsız (rotation-invariant) kesim derinliği:
-    # Her X noktasında sırttan diş dibine olan gerçek kalınlığı (blade_heights),
-    # kesilmemiş namlu kalınlığından (uncut_blade_height_px) çıkarıyoruz.
-    cut_depth_px = np.maximum(0.0, uncut_blade_height_px - blade_heights)
-
-    if teeth_on_top:
-        y_baseline_arr = blade_y_bot - uncut_blade_height_px
-    else:
-        y_baseline_arr = blade_y_top + uncut_blade_height_px
-
-    n_pins = 6 if "6" in profile_type else 5
-    min_distance = max(6, len(cut_depth_px) // 12)
-    v_peaks, _ = find_peaks(cut_depth_px[:active_len], prominence=1.5, distance=min_distance)
-
-    # Sentetik veya ayrık V-dişli anahtarlarda her iki diş arasında derinlik 0'a döner:
-    is_isolated_v_notch = False
-    if len(v_peaks) >= n_pins:
-        zero_returns = 0
-        for idx_p in range(len(v_peaks) - 1):
-            seg = cut_depth_px[v_peaks[idx_p] : v_peaks[idx_p + 1] + 1]
-            if len(seg) > 0 and float(np.min(seg)) <= 0.6:
-                zero_returns += 1
-        if zero_returns >= len(v_peaks) - 2:
-            is_isolated_v_notch = True
-
-    if is_isolated_v_notch:
-        peaks = v_peaks[:n_pins]
-    else:
-        if blade_variation < 2.5 and len(v_peaks) < 4:
-            raise DimpleKeyHardwareError(
-                f"Donanım/Profil Kısıtlaması: Yetersiz 2D diş profili ({len(v_peaks)} çukur bulundu, en az 4 gerekli)."
-            )
-        # Gerçek sürekli profilli anahtarlarda (örn. BAY-TEC, KALE) dişler arasında profil 0'a dönmez;
-        # derin çukurlar, düz basamaklar (plato) ve sığ tepeler eşit aralıklı pim istasyonlarında yer alır.
-        cut_mask_indices = np.where(cut_depth_px[:active_len] > 1.2)[0]
-        cut_start = int(cut_mask_indices[0]) if len(cut_mask_indices) > 0 else max(4, int(active_len * 0.12))
-        first_station = min(cut_start + 4, int(active_len * 0.22))
-        last_station = max(first_station + n_pins * 4, active_len - 4)
-        station_centers = np.linspace(first_station, last_station, n_pins)
-        grad = np.abs(np.gradient(cut_depth_px))
-        win = max(3, int(round((last_station - first_station) / (n_pins * 3.0))))
-        sampled_peaks: List[int] = []
-        for sc in station_centers:
-            c_idx = int(round(sc))
-            lo = max(cut_start, c_idx - win)
-            hi = min(active_len, c_idx + win + 1)
-            if hi > lo:
-                best_local = lo + int(np.argmin(grad[lo:hi]))
-            else:
-                best_local = c_idx
-            sampled_peaks.append(best_local)
-        peaks = np.array(sampled_peaks, dtype=int)
-
-    raw_depths_mm = [round(max(0.10, float(cut_depth_px[p] * ky_scale)), 2) for p in peaks]
-    remaining_heights_mm = [round(max(0.50, float(blade_heights[p] * ky_scale)), 2) for p in peaks]
-    valley_positions_mm = [round(float(p * kx_scale), 2) for p in peaks]
-    pitch_values_mm = [
-        round(valley_positions_mm[i] - valley_positions_mm[i - 1], 2)
-        for i in range(1, len(valley_positions_mm))
-    ]
-
-    total_length_mm = round(float((x_end - x_start + 1) * kx_scale), 2)
-    bow_height_mm = round(float(np.max(heights[: max(1, shoulder_offset)]) * ky_scale), 2)
-    blade_length_mm = round(float(len(blade_heights) * kx_scale), 2)
-    blade_width_mm = round(float(uncut_blade_height_px * ky_scale), 2)
-
-    detected_brand: Optional[str] = None
-    if profile_type.strip().upper() in {"AUTO", "OTOMATIK", "OTOMATİK"}:
-        detected_brand = detect_key_brand_from_bow(roi_bgr, x_start + shoulder_offset)
-
-    # Görsel kanıt çizimi için piksel koordinatlarını kaydet
-    valley_img_pts: List[Tuple[int, int, int, int]] = []
-    for p in peaks:
-        px_x = x1 + x_start + shoulder_offset + int(p)
-        if teeth_on_top:
-            px_y = y1 + int(round(blade_y_top[p]))
-            base_y = y1 + int(round(y_baseline_arr[p]))
-            spine_y = y1 + int(round(blade_y_bot[p]))
-        else:
-            px_y = y1 + int(round(blade_y_bot[p]))
-            base_y = y1 + int(round(y_baseline_arr[p]))
-            spine_y = y1 + int(round(blade_y_top[p]))
-        valley_img_pts.append((px_x, px_y, base_y, spine_y))
-
-    # 2D teknik çizimde gerçek anahtar silüetini birebir göstermek için milimetrik profil eğrileri
-    # Omuz (X=0) referanslı, sırt Y=0 tabanlı milimetrik kontur:
-    step_sz = max(1, len(heights) // 90)
-    sampled_indices = list(range(0, len(heights), step_sz))
-    if sampled_indices[-1] != len(heights) - 1:
-        sampled_indices.append(len(heights) - 1)
-
-    spine_ref_px = float(np.median(blade_y_bot[:active_len] if teeth_on_top else blade_y_top[:active_len]))
-    x_mm_curve: List[float] = []
-    y_upper_mm_curve: List[float] = []
-    y_lower_mm_curve: List[float] = []
-    for idx_c in sampled_indices:
-        x_rel_mm = round(float((idx_c - shoulder_offset) * kx_scale), 2)
-        if teeth_on_top:
-            # Sırt altta (y_bot), dişler üstte (y_top): Y=0 sırt kabul edilir
-            u_mm = round(float((spine_ref_px - y_top[idx_c]) * ky_scale), 2)
-            l_mm = round(float((spine_ref_px - y_bot[idx_c]) * ky_scale), 2)
-        else:
-            # Sırt üstte (y_top), dişler altta (y_bot): Standart görünüm için sırt Y=0, dişler yukarı doğru pozitif kalınlık
-            u_mm = round(float((y_bot[idx_c] - spine_ref_px) * ky_scale), 2)
-            l_mm = round(float((y_top[idx_c] - spine_ref_px) * ky_scale), 2)
-        x_mm_curve.append(x_rel_mm)
-        y_upper_mm_curve.append(u_mm)
-        y_lower_mm_curve.append(l_mm)
-
-    vis_meta: Dict[str, Any] = {
-        "roi_box": (x1, y1, x2, y2),
-        "shoulder_x": x1 + x_start + shoulder_offset,
-        "key_start_x": x1 + x_start,
-        "key_end_x": x1 + x_end,
-        "teeth_on_top": teeth_on_top,
-        "valley_img_pts": valley_img_pts,
-        "total_length_mm": total_length_mm,
-        "bow_height_mm": bow_height_mm,
-        "blade_length_mm": blade_length_mm,
-        "blade_width_mm": blade_width_mm,
-        "remaining_heights_mm": remaining_heights_mm,
-        "pitch_values_mm": pitch_values_mm,
-        "kx_scale": round(kx_scale, 6),
-        "ky_scale": round(ky_scale, 6),
-        "profile_outline_mm": {
-            "x_mm": x_mm_curve,
-            "y_upper_mm": y_upper_mm_curve,
-            "y_lower_mm": y_lower_mm_curve,
-        },
-    }
-
-    return raw_depths_mm, valley_positions_mm, edges, detected_brand, vis_meta
+    return raw_depths_mm, valley_positions_mm, edges_out, detected_brand, vis_meta
 
 
 def _render_annotated_proof_base64(
-    img: np.ndarray,
-    card_pts: np.ndarray,
+    aligned_roi: np.ndarray,
     k: float,
     card_px_width: float,
     effective_profile: str,
@@ -642,124 +1376,117 @@ def _render_annotated_proof_base64(
     vis_meta: Dict[str, Any],
 ) -> str:
     """
-    Kullanıcının çektiği fotoğrafın üzerine:
-    1. Anahtarın gerçek görüntüsüne zoom yaparak,
-    2. Omuz (X=0), toplam boy, namlu boyu, namlu yüksekliği,
-    3. Her dişin omuzdan yatay mesafesi (X), kesim derinliği (d) ve kalan et kalınlığını (h)
-    işleyerek görsel kanıt görüntüsü (Base64 JPEG) üretir.
+    Perspektifi düzeltilmiş ve sırt eksenine yatay hizalanmış anahtar görüntüsü üzerine:
+    - Kalibrasyon ve marka/kod başlık bandı,
+    - Düz sırt (yeşil), kesilmemiş namlu üst sınırı (kesik sarı), Omuz X=0 (kırmızı dikey),
+    - Toplam boy / namlu boyu / namlu eni kumpas çubuğu,
+    - Her diş için yeşil kalan et çizgisi, sarı kesim derinliği çizgisi, camgöbeği tepe noktası
+      ve çakışmayan etiketler çizerek yakınlaştırılmış kanıt fotoğrafı (Base64 JPEG) üretir.
     """
-    canvas = img.copy()
+    h_r, w_r = aligned_roi.shape[:2]
+    target_w = 880.0
+    zoom_scale = float(np.clip(target_w / max(1.0, float(w_r)), 1.0, 3.0))
+    zoomed = cv2.resize(
+        aligned_roi,
+        (0, 0),
+        fx=zoom_scale,
+        fy=zoom_scale,
+        interpolation=cv2.INTER_CUBIC,
+    )
     try:
-        x1, y1, x2, y2 = vis_meta["roi_box"]
-        shoulder_x = vis_meta["shoulder_x"]
-        key_start_x = vis_meta.get("key_start_x", x1)
-        key_end_x = vis_meta.get("key_end_x", x2)
-        teeth_on_top: bool = vis_meta["teeth_on_top"]
-        valley_pts = vis_meta["valley_img_pts"]
-        rem_heights = vis_meta.get("remaining_heights_mm", [])
-        valley_x_mm = [
-            round((pt[0] - shoulder_x) * vis_meta.get("kx_scale", k), 2)
-            for pt in valley_pts
-        ]
+        def tx(px: float) -> int:
+            return int(round(px * zoom_scale))
 
-        # Anahtarın yakın çekim bölgesini önce kırpıp 2.2x büyütelim ki yazılar ve çizgiler kristal netliğinde olsun
-        h_img, w_img = canvas.shape[:2]
-        roi_w = max(1, x2 - x1)
-        roi_h = max(1, y2 - y1)
-        pad_x = max(45, int(roi_w * 0.16))
-        pad_y = max(65, int(roi_h * 0.85))
-
-        crop_x1 = max(0, x1 - pad_x)
-        crop_y1 = max(0, y1 - pad_y)
-        crop_x2 = min(w_img, x2 + pad_x)
-        crop_y2 = min(h_img, y2 + pad_y)
-
-        crop = canvas[crop_y1:crop_y2, crop_x1:crop_x2].copy()
-        zoom_scale = 2.4 if crop.shape[1] < 420 else 1.5
-        zoomed = cv2.resize(
-            crop,
-            (0, 0),
-            fx=zoom_scale,
-            fy=zoom_scale,
-            interpolation=cv2.INTER_CUBIC,
-        )
-
-        def tx(px: int) -> int:
-            return int(round((px - crop_x1) * zoom_scale))
-
-        def ty(py: int) -> int:
-            return int(round((py - crop_y1) * zoom_scale))
+        def ty(py: float) -> int:
+            return int(round(py * zoom_scale))
 
         zh, zw = zoomed.shape[:2]
-        sx = tx(shoulder_x)
-        ks_x = tx(key_start_x)
-        ke_x = tx(key_end_x)
-        ky1 = ty(y1 + 12)
-        ky2 = ty(y2 - 12)
+        sx = tx(vis_meta["shoulder_x"])
+        ks_x = tx(vis_meta["key_start_x"])
+        ke_x = tx(vis_meta["key_end_x"])
+        y_sp = ty(vis_meta["y_spine_ref"])
+        y_uc = ty(vis_meta["y_uncut_edge"])
+        teeth_on_top: bool = vis_meta["teeth_on_top"]
+        valley_pts = vis_meta["valley_roi_pts"]
+        rem_heights = vis_meta.get("remaining_heights_mm", [])
+        valley_x_mm = vis_meta.get("valley_positions_mm", [])
 
-        # Toplam anahtar boyu yatay ölçüm oku (üstte/altta)
+        # Düz sırt çizgisi (yeşil)
+        cv2.line(zoomed, (sx, y_sp), (ke_x, y_sp), (60, 230, 110), 1, cv2.LINE_AA)
+        # Kesilmemiş namlu üst hizası (kesikli turuncu/yeşil)
+        for dash_x in range(sx, ke_x, 12):
+            cv2.line(zoomed, (dash_x, y_uc), (min(ke_x, dash_x + 6), y_uc), (80, 200, 255), 1, cv2.LINE_AA)
+
+        # Toplam boy / namlu boyu / namlu eni kumpas çubuğu
         total_len_mm = vis_meta.get("total_length_mm", 0.0)
         blade_len_mm = vis_meta.get("blade_length_mm", 0.0)
         blade_w_mm = vis_meta.get("blade_width_mm", 0.0)
 
-        dim_y = max(24, ky1 - 28) if not teeth_on_top else min(zh - 22, ky2 + 32)
-        cv2.line(zoomed, (ks_x, dim_y), (ke_x, dim_y), (255, 200, 60), 2)
-        cv2.line(zoomed, (ks_x, dim_y - 6), (ks_x, dim_y + 6), (255, 200, 60), 2)
-        cv2.line(zoomed, (ke_x, dim_y - 6), (ke_x, dim_y + 6), (255, 200, 60), 2)
+        dim_y = max(24, min(y_sp, y_uc) - 56) if teeth_on_top else min(zh - 18, max(y_sp, y_uc) + 74)
+        cv2.line(zoomed, (ks_x, dim_y), (ke_x, dim_y), (60, 200, 255), 2)
+        cv2.line(zoomed, (ks_x, dim_y - 6), (ks_x, dim_y + 6), (60, 200, 255), 2)
+        cv2.line(zoomed, (ke_x, dim_y - 6), (ke_x, dim_y + 6), (60, 200, 255), 2)
         cv2.putText(
             zoomed,
             f"Toplam: {total_len_mm:.2f}mm | Namlu: {blade_len_mm:.2f}mm | En: {blade_w_mm:.2f}mm",
             (max(8, ks_x), max(16, dim_y - 8)),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.48,
-            (255, 230, 110),
+            0.46,
+            (110, 230, 255),
             1,
             cv2.LINE_AA,
         )
 
-        # Omuz (X=0) referans çizgisi
-        cv2.line(zoomed, (sx, max(10, ky1 - 18)), (sx, min(zh - 10, ky2 + 18)), (70, 70, 255), 2)
+        # Omuz (X=0) referans çizgisi (kırmızı dikey)
+        cv2.line(
+            zoomed,
+            (sx, max(12, min(y_sp, y_uc) - 36)),
+            (sx, min(zh - 12, max(y_sp, y_uc) + 36)),
+            (60, 60, 255),
+            2,
+        )
         cv2.putText(
             zoomed,
-            "X=0 (Omuz)",
-            (max(6, sx - 38), min(zh - 10, ky2 + 34) if not teeth_on_top else max(18, ky1 - 20)),
+            "X=0",
+            (max(4, sx - 16), min(zh - 6, max(y_sp, y_uc) + 52) if teeth_on_top else max(16, min(y_sp, y_uc) - 40)),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.46,
-            (110, 110, 255),
+            (100, 100, 255),
             2,
             cv2.LINE_AA,
         )
 
-        # Her diş noktasında hem Kesim Derinliği (Sarı) hem Kalan Kalınlık (Yeşil) gösterimi
+        # Her diş noktasında kalan et (yeşil), kesim derinliği (sarı), camgöbeği tepe noktası ve etiket
         for idx, (pt, d_mm) in enumerate(zip(valley_pts, raw_depths_mm), start=1):
             vx, vy, by, spy = tx(pt[0]), ty(pt[1]), ty(pt[2]), ty(pt[3])
             rem_mm = rem_heights[idx - 1] if idx - 1 < len(rem_heights) else 0.0
             x_mm = valley_x_mm[idx - 1] if idx - 1 < len(valley_x_mm) else 0.0
 
-            # Sırttan diş dibine kalan et kalınlığı (Yeşil çizgi)
             cv2.line(zoomed, (vx - 2, spy), (vx - 2, vy), (80, 240, 120), 2)
-            # Kesilmemiş hizadan diş dibine kesim derinliği (Sarı/Turuncu çizgi)
             cv2.line(zoomed, (vx + 2, by), (vx + 2, vy), (0, 215, 255), 2)
             cv2.circle(zoomed, (vx, vy), 5, (0, 255, 255), -1)
             cv2.circle(zoomed, (vx, vy), 5, (15, 23, 42), 1)
 
-            stagger = ((idx - 1) % 2) * 28
-            lbl_y = (ky1 - 16 - stagger) if teeth_on_top else (ky2 + 22 + stagger)
-            lbl_y = max(22, min(zh - 18, lbl_y))
+            stagger = ((idx - 1) % 2) * 32
+            if teeth_on_top:
+                lbl_y = max(24, min(y_uc, vy) - 18 - stagger)
+            else:
+                lbl_y = min(zh - 18, max(y_uc, vy) + 20 + stagger)
+
             cv2.putText(
                 zoomed,
-                f"D{idx} X:{x_mm:.1f}mm",
-                (max(4, vx - 34), lbl_y),
+                f"D{idx} X:{x_mm:.1f}",
+                (max(4, min(zw - 85, vx - 28)), lbl_y),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.42,
+                0.40,
                 (255, 255, 255),
                 1,
                 cv2.LINE_AA,
             )
             cv2.putText(
                 zoomed,
-                f"-{d_mm:.2f} / K:{rem_mm:.2f}",
-                (max(4, vx - 38), min(zh - 5, lbl_y + 14)),
+                f"-{d_mm:.2f} K:{rem_mm:.2f}",
+                (max(4, min(zw - 95, vx - 34)), min(zh - 5, lbl_y + 14)),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.38,
                 (0, 255, 255),
@@ -801,7 +1528,7 @@ def _render_annotated_proof_base64(
             return ""
         return base64.b64encode(enc.tobytes()).decode("ascii")
     finally:
-        canvas[:] = 0
+        zoomed[:] = 0
 
 
 def match_bitting_profile(
@@ -846,17 +1573,19 @@ def analyze_key_image(
     """
     Ana In-Memory Görüntü Analiz Boru Hattı:
     1. raw_bytes -> np.frombuffer -> cv2.imdecode (Diske ASLA kaydedilmez).
-    2. ISO/IEC 7810 Referans Kart kalibrasyonu (yatay kx ve dikey ky ölçekleme).
-    3. OpenCV + SciPy ile eğimden bağımsız (sırt referanslı) diş, kalan et ve yatay mesafe ölçümü.
-    4. Yalnızca veritabanında tablosu olan profiller için Bitting, diğerleri için RAW_MODE.
-    5. finally bloğunda img[:] = 0 ve gc.collect() ile RAM'den güvenli imha.
+    2. ISO/IEC 7810 Referans Kart alt-piksel köşe tespiti + izotropik metrik düzleme 3x3 Homografi.
+    3. Metrik düzlemde kart maskelenmiş anahtar tespiti, eksen/sırt hizalaması ve yönlü türev alt-piksel kenar ölçümü.
+    4. Plato merkezli SciPy tepe + ortalama-normalize 5/6 pim ızgara uydurma.
+    5. Yalnızca veritabanında tablosu olan profiller için Bitting, diğerleri için RAW_MODE.
+    6. finally bloğunda img[:]=0, metric_img[:]=0, roi[:]=0, nparr[:]=0 ve gc.collect() ile RAM'den güvenli imha.
     """
     if not raw_bytes:
         raise ValueError("Boş görüntü verisi (raw_bytes) gönderildi.")
 
     nparr: Optional[np.ndarray] = None
     img: Optional[np.ndarray] = None
-    warped_img: Optional[np.ndarray] = None
+    metric_img: Optional[np.ndarray] = None
+    aligned_roi: Optional[np.ndarray] = None
 
     try:
         nparr = np.frombuffer(raw_bytes, dtype=np.uint8).copy()
@@ -867,20 +1596,15 @@ def analyze_key_image(
         if img_ref_holder is not None:
             img_ref_holder.append(img)
 
-        card_pts, key_bbox, detector_used = detect_card_and_key(img, yolo_weights_path)
-        warped_img, homography_matrix, k, card_px_width = calibrate_and_rectify(img, card_pts)
+        metric_img, homography_matrix, ppm, card_pts, metric_card_pts, card_px_width, detector_used, inframe_mask = (
+            _detect_card_and_warp_metric(img, yolo_weights_path)
+        )
+        k_orig = ISO_CARD_WIDTH_MM / card_px_width
 
-        # Dikey perspektif telafisi için kartın dikey piksel yüksekliğinden ky ölçeğini hesapla
-        tl, tr, br, bl = card_pts
-        w_px = float(np.linalg.norm(tr - tl) + np.linalg.norm(br - bl)) / 2.0
-        h_px = float(np.linalg.norm(bl - tl) + np.linalg.norm(br - tr)) / 2.0
-        card_h_px = min(w_px, h_px)
-        ky = (ISO_CARD_HEIGHT_MM / card_h_px) if card_h_px > 0 else k
+        key_cnt = _find_key_contour_in_metric(metric_img, metric_card_pts, ppm, inframe_mask=inframe_mask)
 
-        raw_depths_mm, valley_positions_mm, _, detected_brand, vis_meta = (
-            extract_key_profile_and_valleys(
-                img, key_bbox, k, profile_type=profile_type, ky=ky
-            )
+        raw_depths_mm, valley_positions_mm, _, detected_brand, vis_meta, aligned_roi = (
+            _extract_aligned_key_metrics(metric_img, key_cnt, ppm, profile_type=profile_type)
         )
 
         effective_profile = profile_type
@@ -892,9 +1616,8 @@ def analyze_key_image(
         )
 
         annotated_photo_b64 = _render_annotated_proof_base64(
-            img=img,
-            card_pts=card_pts,
-            k=k,
+            aligned_roi=aligned_roi,
+            k=k_orig,
             card_px_width=card_px_width,
             effective_profile=effective_profile,
             bitting_code=bitting_code,
@@ -916,7 +1639,7 @@ def analyze_key_image(
             "blade_length_mm": vis_meta["blade_length_mm"],
             "blade_width_mm": vis_meta["blade_width_mm"],
             "profile_outline_mm": vis_meta["profile_outline_mm"],
-            "scale_factor_k": round(float(k), 6),
+            "scale_factor_k": round(float(k_orig), 6),
             "card_pixel_width": round(float(card_px_width), 2),
             "homography_matrix": homography_matrix.tolist(),
             "detector": detector_used,
@@ -926,8 +1649,10 @@ def analyze_key_image(
     finally:
         if img is not None:
             img[:] = 0
-        if warped_img is not None:
-            warped_img[:] = 0
+        if metric_img is not None:
+            metric_img[:] = 0
+        if aligned_roi is not None:
+            aligned_roi[:] = 0
         if nparr is not None:
             nparr[:] = 0
         gc.collect()

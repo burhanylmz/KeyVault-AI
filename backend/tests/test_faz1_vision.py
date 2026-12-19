@@ -99,3 +99,167 @@ def test_faz1_dimple_key_hardware_error():
     # Hata fırlatılsa bile finally bloğu çalışıp RAM'i sıfırlamalıdır!
     assert len(img_refs) == 1
     assert np.all(img_refs[0][:] == 0)
+
+
+def test_faz1_realistic_synthetic_photos_accuracy(monkeypatch):
+    """
+    Gerçekçi sentetik anahtar fotoğrafları (eğimli ±22°, perspektif 0.04–0.05,
+    dişler yukarı/aşağı, baş solda/sağda, pirinç/nikel, 5/6 pim, basamak/plato kesimler)
+    üzerinde milimetrik derinlik, yatay konum ve namlu eni doğruluğunu test eder.
+    """
+    sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
+    import app.vision_pipeline as vp
+    from synthetic_photo_factory import KeySpec, SceneSpec, random_scene, render_scene
+
+    # Test hızını korumak için OCR motorunu sentetik yazısız anahtarlarda devre dışı bırak
+    monkeypatch.setattr(vp, "_OCR_ENGINE", False)
+
+    controlled = [
+        (
+            "straight_5p",
+            SceneSpec(
+                key=KeySpec([3.8, 7.2, 10.6, 14.0, 17.4], [1.2, 2.4, 0.6, 1.8, 2.2], 6.2, blade_length_mm=22.5),
+                key_angle_deg=0.0, teeth_up=True, bow_left=True, card_angle_deg=0.0,
+                px_per_mm=10.0, perspective=0.0, image_size=(1600, 1200), seed=100,
+            ),
+        ),
+        (
+            "tilted_persp_5p",
+            SceneSpec(
+                key=KeySpec([3.8, 7.2, 10.6, 14.0, 17.4], [1.2, 2.4, 0.6, 1.8, 2.2], 6.2, blade_length_mm=22.5),
+                key_angle_deg=18.0, teeth_up=False, bow_left=True, card_angle_deg=-8.0,
+                px_per_mm=9.0, perspective=0.05, image_size=(1600, 1200), seed=101,
+            ),
+        ),
+        (
+            "bow_right_tilted",
+            SceneSpec(
+                key=KeySpec([3.5, 6.8, 10.1, 13.4, 16.7], [0.8, 2.1, 1.5, 0.5, 2.3], 6.0, blade_length_mm=21.5),
+                key_angle_deg=-22.0, teeth_up=False, bow_left=False, card_angle_deg=6.0,
+                px_per_mm=10.0, perspective=0.04, image_size=(1600, 1200), seed=102,
+            ),
+        ),
+        (
+            "step_plateau_5p",
+            SceneSpec(
+                key=KeySpec([3.6, 6.8, 10.0, 13.2, 16.4], [0.9, 2.3, 1.6, 0.7, 2.1], 5.9, blade_length_mm=20.8),
+                key_angle_deg=3.0, teeth_up=False, bow_left=True, card_angle_deg=-2.0,
+                px_per_mm=8.5, perspective=0.03, image_size=(1600, 1200), seed=103,
+            ),
+        ),
+    ]
+    random_cases = [(f"rand_{s}", random_scene(s)) for s in range(1, 9)]
+    all_cases = controlled + random_cases
+
+    depth_errs = []
+    pos_errs = []
+    bw_errs = []
+
+    for name, sc in all_cases:
+        raw_bytes, gt = render_scene(sc)
+        res = analyze_key_image(raw_bytes, profile_type="AUTO")
+        d_meas = res["raw_depths_mm"]
+        x_meas = res["valley_positions_mm"]
+        d_gt = gt["cut_depths_mm"]
+        x_gt = gt["cut_positions_mm"]
+
+        assert len(d_meas) == len(d_gt), f"{name}: pin sayısı uyuşmadı ({len(d_meas)} vs {len(d_gt)})"
+        d_err = np.abs(np.array(d_meas) - np.array(d_gt))
+        x_err = np.abs(np.array(x_meas) - np.array(x_gt))
+        bw_err = abs(res["blade_width_mm"] - gt["blade_width_mm"])
+
+        if name in {"straight_5p", "tilted_persp_5p", "bow_right_tilted", "step_plateau_5p"}:
+            assert d_err.max() <= 0.15, f"{name}: depth err {d_err.max():.2f}mm ({d_meas} vs {d_gt})"
+            assert x_err.max() <= 0.25, f"{name}: X err {x_err.max():.2f}mm ({x_meas} vs {x_gt})"
+        else:
+            assert d_err.max() <= 0.35, f"{name}: depth err {d_err.max():.2f}mm ({d_meas} vs {d_gt})"
+
+        depth_errs.extend(d_err.tolist())
+        pos_errs.extend(x_err.tolist())
+        bw_errs.append(bw_err)
+
+    assert float(np.mean(depth_errs)) <= 0.15, f"Ortalama derinlik hatası yüksek: {np.mean(depth_errs):.3f}mm"
+    assert float(np.mean(pos_errs)) <= 0.25, f"Ortalama X konum hatası yüksek: {np.mean(pos_errs):.3f}mm"
+    assert float(np.mean(bw_errs)) <= 0.20, f"Ortalama namlu eni hatası yüksek: {np.mean(bw_errs):.3f}mm"
+
+
+def test_faz1_handheld_tablet_edge_cases(monkeypatch):
+    """
+    El ile tutulan Honor tablet çekimlerinde oluşan gerçek dünya kenar durumlarını doğrular:
+    1. Sol üst köşede koyu defter/gölge (120x180) + perspektif 0.10
+    2. Küçük koyu köşe (35x35) + perspektif 0.07
+    3. Dikey (portrait) yüksek perspektifli çekim (1200x1600, perspektif 0.12)
+    4. Dokulu ahşap damarlı masa yüzeyi (Canny kenar gürültüsü)
+    """
+    import cv2
+
+    sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
+    import app.vision_pipeline as vp
+    from synthetic_photo_factory import KeySpec, SceneSpec, render_scene
+
+    monkeypatch.setattr(vp, "_OCR_ENGINE", False)
+
+    def _check(raw_bytes: bytes, gt: dict, label: str) -> None:
+        res = analyze_key_image(raw_bytes, profile_type="AUTO")
+        d_meas = res["raw_depths_mm"]
+        d_gt = gt["cut_depths_mm"]
+        assert len(d_meas) == len(d_gt), f"{label}: pin sayısı uyuşmadı ({len(d_meas)} vs {len(d_gt)})"
+        d_err = np.abs(np.array(d_meas) - np.array(d_gt))
+        assert d_err.max() <= 0.30, f"{label}: depth err {d_err.max():.2f}mm ({d_meas} vs {d_gt})"
+
+    # 1. Büyük koyu köşe + perspektif 0.08 (kart ve anahtar kadraj içinde)
+    sc1 = SceneSpec(
+        key=KeySpec([3.8, 7.2, 10.6, 14.0, 17.4], [1.2, 2.4, 0.6, 1.8, 2.2], 6.2, blade_length_mm=22.5),
+        key_angle_deg=12.0, teeth_up=False, bow_left=True, card_angle_deg=-6.0,
+        px_per_mm=8.5, perspective=0.08, image_size=(1600, 1200), seed=201,
+        card_offset_mm=(-10.0, -18.0), key_offset_mm=(10.0, 42.0),
+    )
+    raw1, gt1 = render_scene(sc1)
+    img1 = cv2.imdecode(np.frombuffer(raw1, np.uint8), cv2.IMREAD_COLOR)
+    img1[:120, :180] = (35, 35, 40)
+    ok, enc1 = cv2.imencode(".jpg", img1)
+    assert ok
+    _check(enc1.tobytes(), gt1, "dark_corner_120x180_p08")
+
+    # 2. Küçük koyu köşe (border_val regresyonu) + perspektif 0.07
+    sc2 = SceneSpec(
+        key=KeySpec([3.8, 7.2, 10.6, 14.0, 17.4], [1.2, 2.4, 0.6, 1.8, 2.2], 6.2, blade_length_mm=22.5),
+        key_angle_deg=10.0, teeth_up=False, bow_left=True, card_angle_deg=-5.0,
+        px_per_mm=10.0, perspective=0.07, image_size=(1600, 1200), seed=203,
+    )
+    raw2, gt2 = render_scene(sc2)
+    img2 = cv2.imdecode(np.frombuffer(raw2, np.uint8), cv2.IMREAD_COLOR)
+    img2[:35, :35] = (35, 35, 40)
+    ok, enc2 = cv2.imencode(".jpg", img2)
+    assert ok
+    _check(enc2.tobytes(), gt2, "dark_corner_35x35_p07")
+
+    # 3. Dikey yüksek perspektifli çekim (1200x1600, perspektif 0.10, kart kadraj içinde)
+    sc3 = SceneSpec(
+        key=KeySpec([3.8, 7.2, 10.6, 14.0, 17.4], [1.2, 2.4, 0.6, 1.8, 2.2], 6.2, blade_length_mm=22.5),
+        key_angle_deg=8.0, teeth_up=False, bow_left=True, card_angle_deg=5.0,
+        px_per_mm=8.0, perspective=0.10, image_size=(1200, 1600), seed=202,
+        card_offset_mm=(0.0, -20.0), key_offset_mm=(5.0, 46.0),
+    )
+    raw3, gt3 = render_scene(sc3)
+    _check(raw3, gt3, "portrait_p10")
+
+    # 4. Dokulu ahşap/mermer damarlı masa yüzeyi (gerçekçi hafif doku)
+    sc4 = SceneSpec(
+        key=KeySpec([3.8, 7.2, 10.6, 14.0, 17.4], [1.2, 2.4, 0.6, 1.8, 2.2], 6.2, blade_length_mm=22.5),
+        key_angle_deg=6.0, teeth_up=False, bow_left=True, card_angle_deg=-3.0,
+        px_per_mm=10.0, perspective=0.04, image_size=(1600, 1200), seed=204,
+    )
+    raw4, gt4 = render_scene(sc4)
+    img4 = cv2.imdecode(np.frombuffer(raw4, np.uint8), cv2.IMREAD_COLOR)
+    gray4 = cv2.cvtColor(img4, cv2.COLOR_BGR2GRAY)
+    desk_mask = gray4 > 175
+    yy, xx = np.mgrid[0 : img4.shape[0], 0 : img4.shape[1]].astype(np.float32)
+    grain = np.sin(yy * 0.35 + np.sin(xx * 0.04) * 3.0) * 6.0 + np.sin(yy * 0.9) * 3.0
+    for ch in range(3):
+        c_arr = img4[:, :, ch].astype(np.float32)
+        c_arr[desk_mask] = np.clip(c_arr[desk_mask] + grain[desk_mask], 0, 255)
+        img4[:, :, ch] = c_arr.astype(np.uint8)
+    ok, enc4 = cv2.imencode(".jpg", img4)
+    assert ok
+    _check(enc4.tobytes(), gt4, "wood_grain_desk")

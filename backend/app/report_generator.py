@@ -191,8 +191,8 @@ def generate_2d_key_vector_base64(
         else "Üretici Kodu Yok — Doğrudan Milimetrik Ölçüm (RAW_MODE)"
     )
     ax.set_title(
-        f"KeyVault-AI 2D Teknik Ölçüm Planı | Marka/Profil: {profile_type} | {title_code}",
-        fontsize=9.5,
+        f"KeyVault-AI 2D Ölçüm Planı | {profile_type} | {title_code}",
+        fontsize=8.5,
         weight="bold",
     )
     ax.set_xlabel("X Ekseni - Omuzdan (X=0) Yatay Mesafe (mm)", fontsize=8.5)
